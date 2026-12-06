@@ -4,6 +4,7 @@ export function DeleteHost(arg1:string):Promise<void>;
 export function GetHosts():Promise<Array<main.Host>>;
 export function GetSettings():Promise<Record<string,string>>;
 export function OpenTab(arg1:string,arg2:number,arg3:number):Promise<string>;
+export function ReadClipboard():Promise<string>;
 export function Resize(arg1:string,arg2:number,arg3:number):Promise<void>;
 export function SaveHost(arg1:any):Promise<void>;
 export function SetSetting(arg1:string,arg2:string):Promise<void>;

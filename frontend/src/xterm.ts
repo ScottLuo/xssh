@@ -1,7 +1,7 @@
 // xterm.ts — xterm.js wrapper: terminal creation, I/O wiring, resize, cleanup.
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { Write, Resize } from '../wailsjs/go/main/App';
+import { Write, Resize, ReadClipboard } from '../wailsjs/go/main/App';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import type { TerminalSettings } from './settings';
 
@@ -87,14 +87,39 @@ function copyToClipboard(text: string): void {
 /**
  * Read text from the system clipboard.
  *
- * `navigator.clipboard.readText` requires a user activation; a right-click
- * provides one on the Wails webviews. Resolves to the clipboard text, or
- * rejects when the API is unsupported so callers treat the paste as a no-op.
+ * Uses a two-layer fallback because the async Web Clipboard API
+ * (`navigator.clipboard.readText`) is unreliable in Wails webviews:
+ *
+ *  1. Try `navigator.clipboard.readText()` (fast, in-process).
+ *  2. If that rejects or returns empty, call the Go backend's
+ *     `ReadClipboard()` which uses native clipboard utilities
+ *     (pbpaste, xclip/xsel/wl-paste, PowerShell Get-Clipboard).
+ *
+ * Resolves to the clipboard text string. Resolves to '' only when all
+ * layers fail (empty clipboard or no tool available).
  */
-function readClipboard(): Promise<string> {
-    return navigator.clipboard?.readText
-        ? navigator.clipboard.readText()
-        : Promise.reject(new Error('clipboard.readText unsupported'));
+async function readClipboard(): Promise<string> {
+    // Layer 1: Web Clipboard API.
+    if (navigator.clipboard?.readText) {
+        try {
+            const text = await navigator.clipboard.readText();
+            if (text) return text;
+            // Empty string: may be a truly empty clipboard or a webview bug.
+            // Fall through to Layer 2 to verify.
+        } catch {
+            // NotAllowedError, InvalidStateError, etc. — fall through.
+        }
+    }
+
+    // Layer 2: Go backend native clipboard.
+    try {
+        const text = await ReadClipboard();
+        if (typeof text === 'string' && text.length > 0) return text;
+    } catch {
+        // Native clipboard tool not found or failed.
+    }
+
+    return '';
 }
 
 /**

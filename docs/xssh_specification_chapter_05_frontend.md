@@ -231,6 +231,22 @@ To fix this, `wireIO` attaches a `contextmenu` listener on the terminal element
      changes**. An empty or unreadable clipboard is a no-op.
    - **Clear** — `term.clear()`.
 
+#### Clipboard Read Fallback Strategy
+
+The Web Clipboard API (`navigator.clipboard.readText`) is unreliable in
+Wails webviews (WebkitGTK, WebView2) due to transient user-activation
+requirements and permission handling. `readClipboard()` therefore uses a
+**two-layer fallback**:
+
+| Layer | Method | When used |
+|-------|--------|-----------|
+| 1 | `navigator.clipboard.readText()` | Fastest; works on modern WebView2. |
+| 2 | Go backend `ReadClipboard()` (native tools: `pbpaste` / `xclip` / `xsel` / `wl-paste` / `PowerShell Get-Clipboard`) | Falls back when Layer 1 rejects or returns empty. |
+
+If **both** layers fail (e.g. no clipboard tool installed), paste is a silent
+no-op — matching the pre-fix behavior for truly empty or inaccessible
+clipboards.
+
 The menu is dismissed on any outside pointer interaction (capture-phase
 `pointerdown` on `document`), on the `Escape` key, or when `dispose()` is
 called.
