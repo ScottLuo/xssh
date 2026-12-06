@@ -36,13 +36,15 @@ function flushRaf(): void {
 let bus: Bus;
 let Write: ReturnType<typeof vi.fn>;
 let Resize: ReturnType<typeof vi.fn>;
+let ReadClipboard: ReturnType<typeof vi.fn>;
 
 beforeEach(async () => {
     bus = createEventBus();
     vi.doMock('../wailsjs/runtime/runtime', () => ({ EventsOn: bus.on }));
     Write = vi.fn().mockResolvedValue(undefined);
     Resize = vi.fn().mockResolvedValue(undefined);
-    vi.doMock('../wailsjs/go/main/App', () => ({ Write, Resize }));
+    ReadClipboard = vi.fn().mockResolvedValue('');
+    vi.doMock('../wailsjs/go/main/App', () => ({ Write, Resize, ReadClipboard }));
     vi.resetModules();
     // Clear the global ResizeObserver instance list for isolation.
     (globalThis as unknown as Record<string, unknown>).__roInstances = [];
@@ -382,7 +384,7 @@ describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
 
         const writeCallsBefore = Write.mock.calls.length;
         menuItem('Paste')!.click();
-        await Promise.resolve(); // let readClipboard().then(...) run
+        await new Promise(r => setTimeout(r, 10)); // let readClipboard() async chain complete
 
         expect(readText).toHaveBeenCalled();
         expect((term as unknown as { pasted: string[] }).pasted).toContain('ls -la');
@@ -398,28 +400,79 @@ describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
         createAndWireTerminal(container, 'sid-ctx-4');
         const term = lastTerm();
         readText.mockResolvedValue('');
+        ReadClipboard.mockResolvedValue(''); // both layers empty → no-op
         rightClick(term);
 
         const writeCallsBefore = Write.mock.calls.length;
         menuItem('Paste')!.click();
-        await Promise.resolve();
+        await new Promise(r => setTimeout(r, 10));
 
         expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
         expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
     });
 
-    it('Paste with an unsupported clipboard API is a no-op (no crash)', async () => {
+    it('Paste with an unsupported clipboard API is a no-op when Go also fails', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-5');
         const term = lastTerm();
         // readText rejects (unsupported / permission denied).
         readText.mockRejectedValue(new Error('denied'));
+        ReadClipboard.mockRejectedValue(new Error('no clipboard tool'));
         rightClick(term);
 
         const writeCallsBefore = Write.mock.calls.length;
         menuItem('Paste')!.click();
-        await Promise.resolve();
+        await new Promise(r => setTimeout(r, 10));
+
+        expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
+        expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
+    });
+
+    it('Paste falls back to Go ReadClipboard when web Clipboard API rejects', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-fb1');
+        const term = lastTerm();
+        readText.mockRejectedValue(new Error('NotAllowedError'));
+        ReadClipboard.mockResolvedValue('hello from go');
+        rightClick(term);
+
+        menuItem('Paste')!.click();
+        await new Promise(r => setTimeout(r, 10));
+
+        expect(ReadClipboard).toHaveBeenCalled();
+        expect((term as unknown as { pasted: string[] }).pasted).toContain('hello from go');
+    });
+
+    it('Paste falls back to Go ReadClipboard when web Clipboard API returns empty', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-fb2');
+        const term = lastTerm();
+        readText.mockResolvedValue('');
+        ReadClipboard.mockResolvedValue('world from go');
+        rightClick(term);
+
+        menuItem('Paste')!.click();
+        await new Promise(r => setTimeout(r, 10));
+
+        expect(ReadClipboard).toHaveBeenCalled();
+        expect((term as unknown as { pasted: string[] }).pasted).toContain('world from go');
+    });
+
+    it('Paste with both web and Go clipboard failing is a no-op', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-fb3');
+        const term = lastTerm();
+        readText.mockRejectedValue(new Error('denied'));
+        ReadClipboard.mockRejectedValue(new Error('xclip not found'));
+        rightClick(term);
+
+        const writeCallsBefore = Write.mock.calls.length;
+        menuItem('Paste')!.click();
+        await new Promise(r => setTimeout(r, 10));
 
         expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
         expect(Write).toHaveBeenCalledTimes(writeCallsBefore);

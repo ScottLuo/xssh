@@ -1,7 +1,7 @@
 /**
  * Unit tests for the Wails v2 generated binding stub files.
  * Validates that:
- * - App.js exports all 11 named functions and delegates to window['go']['main']['App']
+ * - App.js exports all 12 named functions and delegates to window['go']['main']['App']
  * - runtime.js exports all event/window/log functions with correct semantics
  * - EventsOn returns a string ID, EventsOff removes by ID, EventsOnce fires once
  */
@@ -18,7 +18,7 @@ async function importAsRecord(path: string): Promise<Record<string, unknown>> {
 describe('wailsjs/go/main/App.js', () => {
     const METHOD_NAMES = [
         'CloseTab', 'DeleteHost', 'GetHosts', 'GetSettings',
-        'OpenTab', 'Resize', 'SaveHost', 'SetSetting',
+        'OpenTab', 'ReadClipboard', 'Resize', 'SaveHost', 'SetSetting',
         'SetupDB', 'UnlockDB', 'Write',
     ] as const;
 
@@ -36,7 +36,7 @@ describe('wailsjs/go/main/App.js', () => {
         delete (window as unknown as Record<string, unknown>)['go'];
     });
 
-    it('exports all 11 named functions', async () => {
+    it('exports all 12 named functions', async () => {
         const mod = await importAsRecord('./go/main/App.js');
         for (const name of METHOD_NAMES) {
             expect(typeof mod[name]).toBe('function');
@@ -147,6 +147,17 @@ describe('wailsjs/go/main/App.js', () => {
 
         await DeleteHost('h42');
         expect(bridge.DeleteHost).toHaveBeenCalledWith('h42');
+    });
+
+    it('ReadClipboard delegates with no arguments', async () => {
+        const { ReadClipboard } = await import('./go/main/App.js');
+        const bridge = (window as unknown as Record<string, any>).go.main.App;
+        bridge.ReadClipboard.mockResolvedValue('clipboard text');
+
+        const text = await ReadClipboard();
+        expect(bridge.ReadClipboard).toHaveBeenCalledTimes(1);
+        expect(bridge.ReadClipboard).toHaveBeenCalledWith();
+        expect(text).toBe('clipboard text');
     });
 });
 

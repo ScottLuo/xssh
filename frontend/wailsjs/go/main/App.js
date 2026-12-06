@@ -5,6 +5,7 @@ export function DeleteHost(arg1) { return window['go']['main']['App']['DeleteHos
 export function GetHosts() { return window['go']['main']['App']['GetHosts'](); }
 export function GetSettings() { return window['go']['main']['App']['GetSettings'](); }
 export function OpenTab(arg1, arg2, arg3) { return window['go']['main']['App']['OpenTab'](arg1, arg2, arg3); }
+export function ReadClipboard() { return window['go']['main']['App']['ReadClipboard'](); }
 export function Resize(arg1, arg2, arg3) { return window['go']['main']['App']['Resize'](arg1, arg2, arg3); }
 export function SaveHost(arg1) { return window['go']['main']['App']['SaveHost'](arg1); }
 export function SetSetting(arg1, arg2) { return window['go']['main']['App']['SetSetting'](arg1, arg2); }
