@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -200,6 +201,47 @@ func (a *App) Resize(sid string, cols, rows int) error {
 // CloseTab closes the SSH session tab.
 func (a *App) CloseTab(sid string) error {
 	return a.mgr.CloseTab(a.ctx, sid)
+}
+
+// ReadClipboard returns the current system clipboard text using platform-native
+// clipboard utilities. This is used as a fallback when the Web Clipboard API
+// is unavailable or rejects in the Wails webview.
+//
+// Platform tools:
+//   - macOS:   pbpaste
+//   - Windows: powershell -Command Get-Clipboard
+//   - Linux:   wl-paste (Wayland) → xclip → xsel (X11)
+func (a *App) ReadClipboard() (string, error) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("pbpaste")
+	case "windows":
+		cmd = exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard")
+	default: // linux
+		switch {
+		case toolExists("wl-paste"):
+			cmd = exec.Command("wl-paste")
+		case toolExists("xclip"):
+			cmd = exec.Command("xclip", "-selection", "clipboard", "-o")
+		case toolExists("xsel"):
+			cmd = exec.Command("xsel", "--clipboard", "--output")
+		default:
+			return "", fmt.Errorf("no clipboard tool found (tried wl-paste, xclip, xsel)")
+		}
+	}
+
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("read clipboard: %w", err)
+	}
+	return string(out), nil
+}
+
+// toolExists checks whether the given executable is available on the PATH.
+func toolExists(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 // UnlockDB unlocks the encrypted database with the given passphrase.

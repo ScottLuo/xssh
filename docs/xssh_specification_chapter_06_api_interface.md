@@ -49,6 +49,7 @@ All methods below are on `*App` and are auto-bound by Wails.
 | `SetupDB` | `func (a *App) SetupDB(passphrase string) error` | `SetupDB(passphrase: string): Promise<void>` | First-run: set passphrase + create DB |
 | `GetSettings` | `func (a *App) GetSettings() (map[string]string, error)` | `GetSettings(): Promise<Record<string,string>>` | Get all app settings |
 | `SetSetting` | `func (a *App) SetSetting(key, value string) error` | `SetSetting(key: string, value: string): Promise<void>` | Set a single app setting |
+| `ReadClipboard` | `func (a *App) ReadClipboard() (string, error)` | `ReadClipboard(): Promise<string>` | Read system clipboard text (native tools) |
 
 ### 6.2.3 Method Details
 
@@ -135,6 +136,39 @@ func (a *App) CloseTab(sid string) error {
 
 **Idempotent**: Calling `CloseTab` on an already-closed session returns `nil`.
 
+#### `ReadClipboard`
+
+```go
+func (a *App) ReadClipboard() (string, error) {
+    // Platform-specific clipboard tools:
+    //   macOS:   pbpaste
+    //   Windows: powershell -NoProfile -Command Get-Clipboard
+    //   Linux:   wl-paste → xclip → xsel (first found wins)
+    var cmd *exec.Cmd
+    switch runtime.GOOS {
+    case "darwin":
+        cmd = exec.Command("pbpaste")
+    case "windows":
+        cmd = exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard")
+    default:
+        // ...
+    }
+    out, err := cmd.Output()
+    if err != nil {
+        return "", fmt.Errorf("read clipboard: %w", err)
+    }
+    return string(out), nil
+}
+```
+
+**Purpose**: Provides a reliable native clipboard read as a fallback when the
+Web Clipboard API (`navigator.clipboard.readText`) rejects or returns empty in
+the Wails webview. The frontend calls this only after Layer 1 (Web API) fails.
+
+**Error cases**:
+- No clipboard tool found on PATH → `"no clipboard tool found (tried wl-paste, xclip, xsel)"`
+- Tool execution error → `"read clipboard: <detail>"`
+
 #### `UnlockDB`
 
 ```go
@@ -202,6 +236,7 @@ export function UnlockDB(arg1: string): Promise<void>;
 export function SetupDB(arg1: string): Promise<void>;
 export function GetSettings(): Promise<Record<string, string>>;
 export function SetSetting(arg1: string, arg2: string): Promise<void>;
+export function ReadClipboard(): Promise<string>;
 ```
 
 The `Host` type is defined in `frontend/wailsjs/go/models.ts`:
