@@ -1,9 +1,14 @@
 // xterm.ts — xterm.js wrapper: terminal creation, I/O wiring, resize, cleanup.
+//
+// All copy/paste traffic goes through the shared ClipboardController/Gateway
+// (see ./clipboard/*). There is no navigator.clipboard/execCommand usage and
+// no direct ReadClipboard import here anymore.
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { Write, Resize, ReadClipboard } from '../wailsjs/go/main/App';
+import { Write, Resize } from '../wailsjs/go/main/App';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import type { TerminalSettings } from './settings';
+import { clipboardController } from './clipboard/controller';
 
 /**
  * Options for the xterm.js terminal, derived from the user's settings.
@@ -46,7 +51,9 @@ export function createTerminal(
             cursor: '#aeafad',
         },
         allowProposedApi: true,
-        rightClickSelectsWord: true,
+        // Right-click must never replace the current selection; the custom
+        // context menu snapshots the selection when it opens.
+        rightClickSelectsWord: false,
     });
 
     const fit = new FitAddon();
@@ -55,71 +62,6 @@ export function createTerminal(
     fit.fit();
 
     return { term, fit };
-}
-
-/**
- * Copy text to the system clipboard.
- *
- * Uses the async Clipboard API when available, falling back to a hidden
- * textarea + `execCommand('copy')` for older webviews. Failures are
- * swallowed (e.g. the clipboard is unavailable in an insecure context).
- * This is the single source of truth for clipboard writes so the auto-copy
- * path and the right-click menu share identical behavior.
- */
-function copyToClipboard(text: string): void {
-    if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(text).catch(() => {
-            /* clipboard may be unavailable (e.g., insecure context) */
-        });
-    } else {
-        // Fallback: hidden textarea + execCommand.
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-    }
-}
-
-/**
- * Read text from the system clipboard.
- *
- * Uses a two-layer fallback because the async Web Clipboard API
- * (`navigator.clipboard.readText`) is unreliable in Wails webviews:
- *
- *  1. Try `navigator.clipboard.readText()` (fast, in-process).
- *  2. If that rejects or returns empty, call the Go backend's
- *     `ReadClipboard()` which uses native clipboard utilities
- *     (pbpaste, xclip/xsel/wl-paste, PowerShell Get-Clipboard).
- *
- * Resolves to the clipboard text string. Resolves to '' only when all
- * layers fail (empty clipboard or no tool available).
- */
-async function readClipboard(): Promise<string> {
-    // Layer 1: Web Clipboard API.
-    if (navigator.clipboard?.readText) {
-        try {
-            const text = await navigator.clipboard.readText();
-            if (text) return text;
-            // Empty string: may be a truly empty clipboard or a webview bug.
-            // Fall through to Layer 2 to verify.
-        } catch {
-            // NotAllowedError, InvalidStateError, etc. — fall through.
-        }
-    }
-
-    // Layer 2: Go backend native clipboard.
-    try {
-        const text = await ReadClipboard();
-        if (typeof text === 'string' && text.length > 0) return text;
-    } catch {
-        // Native clipboard tool not found or failed.
-    }
-
-    return '';
 }
 
 /**
@@ -180,56 +122,103 @@ export function wireIO(
     });
 
     // --- Auto-copy on selection (standard terminal behavior) ---
-    // Debounce the clipboard write to avoid racing multiple async
-    // writeText calls during a mouse-drag selection. During a drag,
-    // onSelectionChange fires on every mouse-move event (~16 ms apart),
-    // producing dozens of in-flight writeText Promises. Without debouncing,
-    // an earlier (partial) write may resolve after a later (complete) write,
-    // leaving the clipboard with only a subset of the selection.
-    const DEBOUNCE_MS = 150;
+    // Mouse selections complete the automatic copy on pointer-up (the
+    // selection is final then). Keyboard-driven selection changes use only a
+    // short debounce; intermediate onSelectionChange events during a mouse
+    // drag update state only (spec §5.5.6).
+    const AUTO_COPY_DEBOUNCE_MS = 50;
     let selectionTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSelection = '';
+    let lastPointerType = '';
 
-    const flushSelection = (): void => {
-        if (!lastSelection) return;
-        const text = lastSelection;
-        lastSelection = '';
-        copyToClipboard(text);
-    };
+    const ctxTarget = term.element ?? container;
 
-    const selectionSub = term.onSelectionChange(() => {
-        const selection = term.getSelection();
-        // Cancel any pending write from a previous (incomplete) selection.
+    const clearSelectionTimer = (): void => {
         if (selectionTimer !== null) {
             clearTimeout(selectionTimer);
             selectionTimer = null;
         }
-        if (selection) {
-            lastSelection = selection;
+    };
+
+    const flushSelection = (): void => {
+        const text = lastSelection;
+        lastSelection = '';
+        if (text) {
+            clipboardController.requestCopy(sessionId, text, 'automatic');
+        }
+    };
+
+    // Pointer-up finalizes a mouse-driven selection immediately.
+    const onPointerUp = (): void => {
+        if (lastPointerType === 'mouse') {
+            clearSelectionTimer();
+            flushSelection();
+        }
+    };
+    ctxTarget.addEventListener('pointerup', onPointerUp);
+
+    const selectionSub = term.onSelectionChange(() => {
+        // Track the pointer type so keyboard selections can be detected.
+        // (jsdom and real browsers both expose pointerType on PointerEvent;
+        // synthetic MouseEvents leave it undefined → treated as keyboard.)
+        lastSelection = term.getSelection();
+        clearSelectionTimer();
+        // Only keyboard-driven selection changes are debounced; mouse
+        // selections are completed on pointer-up above.
+        if (lastSelection && lastPointerType !== 'mouse') {
             selectionTimer = setTimeout(() => {
                 selectionTimer = null;
                 flushSelection();
-            }, DEBOUNCE_MS);
-        } else {
-            // Selection cleared — reset so we don't re-write an old value.
-            lastSelection = '';
+            }, AUTO_COPY_DEBOUNCE_MS);
         }
     });
 
-    // --- Right-click context menu (Copy / Paste / Clear) ---
-    // xterm.js does not draw its own OS context menu, and
-    // `rightClickSelectsWord` (set in createTerminal) hijacks right-click to
-    // select the word under the cursor. We therefore attach our own
-    // `contextmenu` handler to the terminal element that suppresses the native
-    // menu, re-focuses the terminal (so keyboard paste is reliable afterwards),
-    // and shows a small Copy / Paste / Clear menu at the cursor.
+    // Track the pointer type on the terminal element itself: a `pointerdown`
+    // followed by `pointerup` on the same element marks a mouse-driven
+    // selection (a selection started by keyboard shift/arrows has no pointer
+    // sequence). This works even when the pointer leaves the terminal during
+    // a drag, because only the down event needs to be seen.
     //
-    // Paste reads the clipboard and routes the text through `term.paste()`,
-    // which emits xterm's native `onData` event → the base64 pipeline above →
-    // App.Write. No other I/O code changes are required.
+    // Real pointerdown carries pointerType ('mouse'/'touch'/'pen'); synthetic
+    // MouseEvents (used by tests and some automation) leave it undefined, so
+    // a MouseEvent instance is also treated as a mouse selection.
+    const onPointerDownForType = (e: Event): void => {
+        const pType = (e as PointerEvent).pointerType;
+        lastPointerType = pType || (e instanceof MouseEvent ? 'mouse' : 'keyboard');
+    };
+    ctxTarget.addEventListener('pointerdown', onPointerDownForType, true);
+
+    // --- Right-click context menu (Copy / Paste / Clear) ---
+    // The native menu is suppressed with preventDefault() and the selection
+    // is NEVER replaced or focused before the menu opens (right-click
+    // selects nothing since rightClickSelectsWord=false). The selection is
+    // snapshotted when the menu opens; Copy uses that snapshot and is
+    // disabled when it is empty. Focus is restored after every menu exit
+    // path (Copy, Paste, Clear, Escape, outside click, disposal) and only
+    // when the terminal is still current/visible.
+    //
+    // Paste creates a per-terminal operation token, awaits the native read
+    // with a timeout via the controller, discards stale/token-mismatched
+    // results, distinguishes an empty clipboard from errors, and calls
+    // term.paste(text) exactly once on success. term.paste routes through
+    // the onData → base64 → App.Write pipeline, the only SSH input path.
+    const READ_TIMEOUT_MS = 3000;
     let ctxMenu: HTMLElement | null = null;
-    let onDocPointerDown: ((e: PointerEvent) => void) | null = null;
+    let onDocPointerDown: ((e: Event) => void) | null = null;
     let onDocKeydown: ((e: KeyboardEvent) => void) | null = null;
+    /** True once this terminal has been invalidated (dispose). */
+    let disposed = false;
+
+    /**
+     * Restore focus after a menu exit — only when the terminal is still
+     * current (the shared controller tracks the active sid) and not disposed.
+     */
+    const restoreFocus = (): void => {
+        if (disposed) return;
+        if (clipboardController.getActiveSid() === sessionId) {
+            term.focus();
+        }
+    };
 
     const dismissContextMenu = (): void => {
         if (onDocPointerDown) {
@@ -246,38 +235,81 @@ export function wireIO(
         ctxMenu = null;
     };
 
-    const makeMenuItem = (label: string, onActivate: () => void): HTMLElement => {
+    const makeMenuItem = (label: string, onActivate: () => void, disabled = false): HTMLElement => {
         const item = document.createElement('div');
         item.className = 'xssh-ctx-item';
+        if (disabled) {
+            item.classList.add('disabled');
+            item.setAttribute('aria-disabled', 'true');
+        } else {
+            item.addEventListener('click', (e: MouseEvent) => {
+                e.stopPropagation();
+                const wasActive = clipboardController.getActiveSid() === sessionId && !disposed;
+                dismissContextMenu();
+                onActivate();
+                // Restore focus after Copy/Paste/Clear, but only when this
+                // terminal is still current and was active when the action ran.
+                if (wasActive) restoreFocus();
+            });
+        }
         item.textContent = label;
-        item.addEventListener('click', (e: MouseEvent) => {
-            e.stopPropagation();
-            dismissContextMenu();
-            onActivate();
-        });
         return item;
+    };
+
+    /**
+     * Paste flow: per-terminal token → native read with timeout → stale
+     * discard → empty-vs-error handling → exactly one term.paste → focus in
+     * finally when still current.
+     */
+    const pasteFromClipboard = (): void => {
+        const token = clipboardController.beginPaste(sessionId);
+        clipboardController.readForPaste(sessionId, token, READ_TIMEOUT_MS)
+            .then((result) => {
+                if (typeof result !== 'string') {
+                    // Error (incl. stale/superseded): visible, no term.paste.
+                    if (clipboardController.isPasteCurrent(sessionId, token) && !disposed) {
+                        reportClipboardError(result);
+                    }
+                    return;
+                }
+                if (result) {
+                    // Exactly one paste for a current, non-empty read.
+                    term.paste(result);
+                }
+                // A successful "" means an empty clipboard: no-op, no error.
+            })
+            .finally(() => {
+                restoreFocus();
+            });
+    };
+
+    /** Surface a clipboard failure in the terminal output (non-blocking). */
+    const reportClipboardError = (err: Error): void => {
+        try {
+            term.write(`\r\n\x1b[31m${err.message}\x1b[0m\r\n`);
+        } catch {
+            /* terminal may be disposed */
+        }
     };
 
     const showContextMenu = (x: number, y: number): void => {
         dismissContextMenu();
 
+        // Snapshot the selection when the menu opens — Copy always uses it.
+        const selection = term.getSelection();
+
         const menu = document.createElement('div');
         menu.className = 'xssh-ctx-menu';
 
-        // Copy: current selection (consistent with the auto-copy path).
+        // Copy: the snapshot, disabled when the snapshot is empty.
         menu.appendChild(makeMenuItem('Copy', () => {
-            const sel = term.getSelection();
-            if (sel) copyToClipboard(sel);
-        }));
-        // Paste: read clipboard → term.paste → onData → App.Write.
+            if (selection) {
+                clipboardController.requestCopy(sessionId, selection, 'explicit');
+            }
+        }, selection === ''));
+        // Paste: token + native read → term.paste → onData → App.Write.
         menu.appendChild(makeMenuItem('Paste', () => {
-            readClipboard()
-                .then(text => {
-                    if (text) term.paste(text);
-                })
-                .catch(() => {
-                    /* clipboard read failed or unsupported — no-op */
-                });
+            pasteFromClipboard();
         }));
         // Clear: reset the visible terminal buffer.
         menu.appendChild(makeMenuItem('Clear', () => {
@@ -296,14 +328,19 @@ export function wireIO(
 
         ctxMenu = menu;
 
-        // Dismiss on any outside pointer interaction or the Escape key.
-        onDocPointerDown = (e: PointerEvent) => {
+        // Dismiss on any outside pointer interaction or Escape; both restore
+        // focus when the terminal is still current (spec §5.5.6).
+        onDocPointerDown = (e: Event) => {
             if (ctxMenu && !ctxMenu.contains(e.target as Node)) {
                 dismissContextMenu();
+                restoreFocus();
             }
         };
         onDocKeydown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') dismissContextMenu();
+            if (e.key === 'Escape') {
+                dismissContextMenu();
+                restoreFocus();
+            }
         };
         document.addEventListener('pointerdown', onDocPointerDown, true);
         document.addEventListener('keydown', onDocKeydown, true);
@@ -311,11 +348,11 @@ export function wireIO(
 
     const onContextMenu = (e: MouseEvent): void => {
         e.preventDefault(); // suppress the native menu
-        term.focus();       // re-acquire focus so paste is reliable
+        // NOTE: no term.focus() here — the menu must not steal focus from a
+        // selection before it opens.
         showContextMenu(e.clientX, e.clientY);
     };
 
-    const ctxTarget = term.element ?? container;
     ctxTarget.addEventListener('contextmenu', onContextMenu);
 
     // --- Resize propagation ---
@@ -333,10 +370,16 @@ export function wireIO(
 
     // --- Cleanup ---
     const dispose = (): void => {
+        // Mark this terminal disposed so no late focus/paste can act on it.
+        disposed = true;
         if (selectionTimer !== null) {
             clearTimeout(selectionTimer);
             selectionTimer = null;
         }
+        // Invalidate this terminal's pending clipboard operations and drop
+        // its paste token so late completions are ignored by the controller
+        // (spec §5.5.6: disposal invalidates pending operations).
+        clipboardController.retire(sessionId);
         // Remove the context-menu listener and any open menu.
         ctxTarget.removeEventListener('contextmenu', onContextMenu);
         dismissContextMenu();

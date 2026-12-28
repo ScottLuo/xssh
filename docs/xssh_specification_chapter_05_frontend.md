@@ -225,8 +225,11 @@ viewport, and styles remain in `styles.css`.
 #### Copy requests share one coordinator
 
 All terminal copy requests use the shared `ClipboardGateway`, which calls the
-individually exported generated `WriteClipboard` binding. Per-terminal debounce
-timers and browser clipboard fallbacks are not used.
+individually exported generated `WriteClipboard` binding. Browser clipboard
+fallbacks are not used. Automatic copies complete on pointer-up for mouse
+selections; a short debounce applies only to keyboard-driven selection changes.
+Intermediate `onSelectionChange` events during a mouse drag update state only
+and do not queue a write.
 
 The application-wide `ClipboardController` accepts automatic copies only from
 the active terminal. Pending automatic requests use latest-request-wins
