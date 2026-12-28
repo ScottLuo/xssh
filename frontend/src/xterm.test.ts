@@ -1,3 +1,6 @@
+// xterm.test.ts — regression tests for the terminal I/O wiring and the
+// rewritten clipboard subsystem (auto-copy arbitration, context menu,
+// paste lifecycle, focus restoration, disposal). Spec chapter 05 §5.5.6.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Terminal } from '@xterm/xterm';
 
@@ -18,11 +21,23 @@ function createEventBus() {
 }
 
 type Bus = ReturnType<typeof createEventBus>;
+/**
+ * The fake Terminal type. `selectedText` drives `getSelection()`; `pasted`
+ * records `term.paste(text)` calls; `element` is the DOM node listeners
+ * attach to; `options` mirrors the real Terminal.options.
+ */
 type FakeTerm = Terminal & {
     written: string[];
     disposed: boolean;
     dataHandlers: Array<(d: string) => void>;
+    selectionHandlers: Array<() => void>;
     emitData: (d: string) => void;
+    selectedText: string;
+    pasted: string[];
+    clearCalls: number;
+    focused: boolean;
+    element: HTMLElement;
+    options: { fontSize: number; scrollback: number; rightClickSelectsWord: boolean };
 };
 
 function getRo(): Array<{ observed: Element | null; connected: boolean; trigger: () => void }> {
@@ -37,6 +52,7 @@ let bus: Bus;
 let Write: ReturnType<typeof vi.fn>;
 let Resize: ReturnType<typeof vi.fn>;
 let ReadClipboard: ReturnType<typeof vi.fn>;
+let WriteClipboard: ReturnType<typeof vi.fn>;
 
 beforeEach(async () => {
     bus = createEventBus();
@@ -44,11 +60,24 @@ beforeEach(async () => {
     Write = vi.fn().mockResolvedValue(undefined);
     Resize = vi.fn().mockResolvedValue(undefined);
     ReadClipboard = vi.fn().mockResolvedValue('');
-    vi.doMock('../wailsjs/go/main/App', () => ({ Write, Resize, ReadClipboard }));
+    WriteClipboard = vi.fn().mockResolvedValue(undefined);
+    vi.doMock('../wailsjs/go/main/App', () => ({
+        Write, Resize, ReadClipboard, WriteClipboard,
+    }));
     vi.resetModules();
     // Clear the global ResizeObserver instance list for isolation.
     (globalThis as unknown as Record<string, unknown>).__roInstances = [];
+    // Reset the shared controller's state between tests.
+    const { clipboardController } = await import('./clipboard/controller');
+    clipboardController.setActiveSid(null);
 });
+
+/** Returns the most recently created fake Terminal. */
+const lastTerm = (): FakeTerm => {
+    const instances = ((globalThis as unknown as Record<string, unknown>)
+        .__xtermInstances as unknown as Array<FakeTerm>);
+    return instances[instances.length - 1];
+};
 
 describe('createTerminal', () => {
     it('creates and opens a terminal and loads the fit addon', async () => {
@@ -60,6 +89,8 @@ describe('createTerminal', () => {
         // The fake terminal records open() being called.
         const fake = term as FakeTerm;
         expect((fake as unknown as { openCalls: number }).openCalls).toBe(1);
+        // Right-click must never replace the current selection.
+        expect(fake.options.rightClickSelectsWord).toBe(false);
     });
 });
 
@@ -146,169 +177,113 @@ describe('wireIO / createAndWireTerminal', () => {
     });
 });
 
-describe('wireIO — auto-copy on selection (debounced)', () => {
-    let writeText: ReturnType<typeof vi.fn>;
+describe('wireIO — auto-copy on selection (pointer-up / keyboard debounce)', () => {
+    /** Fire a pointerdown followed by pointerup on the terminal element. */
+    const mouseSelect = (term: FakeTerm, text: string): void => {
+        const target = term.element;
+        term.selectedText = text;
+        term.selectionHandlers[0]();
+        target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        target.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    };
 
-    beforeEach(async () => {
-        writeText = vi.fn().mockResolvedValue(undefined);
-        Object.defineProperty(navigator, 'clipboard', {
-            value: { writeText },
-            writable: true,
-            configurable: true,
-        });
-    });
-
-    it('copies only the final stable selection after rapid selection changes', async () => {
+    it('mouse selection copies the final selection on pointer-up (no intermediate writes)', async () => {
         vi.useFakeTimers();
         try {
             const { createAndWireTerminal } = await import('./xterm');
+            const { clipboardController } = await import('./clipboard/controller');
+            clipboardController.setActiveSid('sid-copy-1');
             const container = document.createElement('div');
             createAndWireTerminal(container, 'sid-copy-1');
-            const instances = (globalThis as unknown as Record<string, unknown>)
-                .__xtermInstances as Array<FakeTerm>;
-            const term = instances[instances.length - 1];
+            const term = lastTerm();
 
-            // Simulate a drag: multiple selection changes with growing text
-            (term as unknown as { selectedText: string }).selectedText = 'line1';
+            // Intermediate drag changes: state only — no native write yet.
+            term.selectedText = 'line1';
             term.selectionHandlers[0]();
-
-            (term as unknown as { selectedText: string }).selectedText = 'line1\nline2';
+            term.selectedText = 'line1\nline2';
             term.selectionHandlers[0]();
+            expect(WriteClipboard).not.toHaveBeenCalled();
 
-            (term as unknown as { selectedText: string }).selectedText = 'line1\nline2\nline3';
-            term.selectionHandlers[0]();
-
-            // Before the 150 ms debounce expires, clipboard should NOT have been written yet.
-            expect(writeText).not.toHaveBeenCalled();
-
-            // Advance past the debounce window.
-            vi.advanceTimersByTime(150);
-
-            // Exactly one write with the final, complete selection.
-            expect(writeText).toHaveBeenCalledTimes(1);
-            expect(writeText).toHaveBeenCalledWith('line1\nline2\nline3');
+            // Pointer-up finalizes: exactly one automatic write with the full selection.
+            mouseSelect(term, 'line1\nline2\nline3');
+            expect(WriteClipboard).toHaveBeenCalledTimes(1);
+            expect(WriteClipboard).toHaveBeenCalledWith('line1\nline2\nline3');
         } finally {
             vi.useRealTimers();
         }
     });
 
-    it('does not write to clipboard when selection is cleared before debounce', async () => {
+    it('keyboard selection change is debounced and copies the latest selection', async () => {
         vi.useFakeTimers();
         try {
             const { createAndWireTerminal } = await import('./xterm');
+            const { clipboardController } = await import('./clipboard/controller');
+            clipboardController.setActiveSid('sid-copy-2');
             const container = document.createElement('div');
             createAndWireTerminal(container, 'sid-copy-2');
-            const instances = (globalThis as unknown as Record<string, unknown>)
-                .__xtermInstances as Array<FakeTerm>;
-            const term = instances[instances.length - 1];
+            const term = lastTerm();
 
-            // Set a partial selection.
-            (term as unknown as { selectedText: string }).selectedText = 'partial';
+            // Keyboard selection: no pointer sequence, so a short debounce applies.
+            term.selectedText = 'kbd';
             term.selectionHandlers[0]();
+            expect(WriteClipboard).not.toHaveBeenCalled();
 
-            // Clear the selection before the 150 ms debounce fires.
-            (term as unknown as { selectedText: string }).selectedText = '';
-            term.selectionHandlers[0]();
-
-            // Advance past the debounce window.
-            vi.advanceTimersByTime(200);
-
-            // No write should have occurred.
-            expect(writeText).not.toHaveBeenCalled();
+            vi.advanceTimersByTime(100);
+            // Latest-request-wins: exactly one automatic write after debounce.
+            expect(WriteClipboard).toHaveBeenCalledTimes(1);
+            expect(WriteClipboard).toHaveBeenCalledWith('kbd');
         } finally {
             vi.useRealTimers();
         }
     });
 
-    it('dispose() clears the pending selection timer so no write occurs after teardown', async () => {
+    it('a cleared selection is not copied', async () => {
         vi.useFakeTimers();
         try {
             const { createAndWireTerminal } = await import('./xterm');
+            const { clipboardController } = await import('./clipboard/controller');
+            clipboardController.setActiveSid('sid-copy-3');
             const container = document.createElement('div');
-            const wired = createAndWireTerminal(container, 'sid-copy-3');
-            const instances = (globalThis as unknown as Record<string, unknown>)
-                .__xtermInstances as Array<FakeTerm>;
-            const term = instances[instances.length - 1];
+            createAndWireTerminal(container, 'sid-copy-3');
+            const term = lastTerm();
+            const target = term.element;
 
-            // Set a selection and trigger the handler.
-            (term as unknown as { selectedText: string }).selectedText = 'text-to-copy';
+            // A drag that ends with an empty selection: intermediate change
+            // sets state, pointer-up with empty selection must not write.
+            term.selectedText = 'partial';
             term.selectionHandlers[0]();
-
-            // Dispose before the debounce fires.
-            wired.dispose();
-
-            // Advance past the debounce window.
-            vi.advanceTimersByTime(200);
-
-            // No write should have occurred after dispose.
-            expect(writeText).not.toHaveBeenCalled();
+            term.selectedText = '';
+            term.selectionHandlers[0]();
+            target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+            target.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+            expect(WriteClipboard).not.toHaveBeenCalled();
         } finally {
             vi.useRealTimers();
         }
     });
 
-    it('falls back to execCommand when navigator.clipboard is unavailable', async () => {
-        vi.useFakeTimers();
-        const execCommandMock = vi.fn().mockReturnValue(true);
-        document.execCommand = execCommandMock;
-        try {
-            // Remove clipboard API to trigger the fallback path.
-            Object.defineProperty(navigator, 'clipboard', {
-                value: undefined,
-                writable: true,
-                configurable: true,
-            });
+    it('copies from a non-active terminal are rejected by the controller', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('other-sid');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-copy-4');
+        const term = lastTerm();
 
-            const { createAndWireTerminal } = await import('./xterm');
-            const container = document.createElement('div');
-            createAndWireTerminal(container, 'sid-copy-4');
-            const instances = (globalThis as unknown as Record<string, unknown>)
-                .__xtermInstances as Array<FakeTerm>;
-            const term = instances[instances.length - 1];
-
-            (term as unknown as { selectedText: string }).selectedText = 'fallback text';
-            term.selectionHandlers[0]();
-
-            vi.advanceTimersByTime(150);
-
-            // execCommand should have been called with 'copy'.
-            expect(execCommandMock).toHaveBeenCalledWith('copy');
-            // The navigator.clipboard.writeText mock should NOT have been called.
-            expect(writeText).not.toHaveBeenCalled();
-        } finally {
-            vi.useRealTimers();
-            // Restore clipboard for subsequent tests.
-            Object.defineProperty(navigator, 'clipboard', {
-                value: { writeText },
-                writable: true,
-                configurable: true,
-            });
-        }
+        mouseSelect(term, 'text');
+        expect(WriteClipboard).not.toHaveBeenCalled();
     });
 });
 
 describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
-    let writeText: ReturnType<typeof vi.fn>;
-    let readText: ReturnType<typeof vi.fn>;
-
-    /** Returns the most recently created fake Terminal. */
-    const lastTerm = (): FakeTerm => {
-        const instances = ((globalThis as unknown as Record<string, unknown>)
-            .__xtermInstances as unknown as Array<FakeTerm>);
-        return instances[instances.length - 1];
-    };
-
     /** Dispatch a `contextmenu` event on the terminal element. */
-    const rightClick = (term: FakeTerm, opts: { preventDefault?: boolean } = {}): void => {
-        const target = (term as unknown as { element: HTMLElement }).element;
-        const e = new MouseEvent('contextmenu', {
+    const rightClick = (term: FakeTerm): void => {
+        term.element.dispatchEvent(new MouseEvent('contextmenu', {
             clientX: 120,
             clientY: 80,
             bubbles: true,
             cancelable: true,
-        });
-        if (opts.preventDefault === false) e.preventDefault = vi.fn();
-        target.dispatchEvent(e);
+        }));
     };
 
     const menuItem = (label: string): HTMLElement | null =>
@@ -322,28 +297,17 @@ describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
         document.querySelectorAll('.xssh-ctx-menu').forEach(m => m.remove());
     };
 
-    beforeEach(async () => {
-        writeText = vi.fn().mockResolvedValue(undefined);
-        readText = vi.fn().mockResolvedValue('');
-        Object.defineProperty(navigator, 'clipboard', {
-            value: { writeText, readText },
-            writable: true,
-            configurable: true,
-        });
-    });
-
     afterEach(() => {
         // Remove any menu DOM node so document-wide queries in the next test
         // don't pick up stale items.
         dismissAllMenus();
     });
 
-    it('right-click shows a menu with Copy/Paste/Clear, prevents the default, and focuses the terminal', async () => {
+    it('right-click shows a menu with Copy/Paste/Clear, prevents the default, and does NOT focus', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-1');
         const term = lastTerm();
-        const target = (term as unknown as { element: HTMLElement }).element;
         const e = new MouseEvent('contextmenu', {
             clientX: 120,
             clientY: 80,
@@ -351,164 +315,147 @@ describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
             cancelable: true,
         });
         const spy = vi.spyOn(e, 'preventDefault');
-        target.dispatchEvent(e);
+        term.element.dispatchEvent(e);
 
         expect(menuInDom()).toBe(true);
         expect(menuItem('Copy')).not.toBeNull();
         expect(menuItem('Paste')).not.toBeNull();
         expect(menuItem('Clear')).not.toBeNull();
-        // Native menu suppressed and terminal re-focused.
+        // Native menu suppressed, but the terminal must NOT be focused before
+        // the menu opens (focus would replace the selection).
         expect(spy).toHaveBeenCalled();
-        expect(term.focused).toBe(true);
+        expect(term.focused).toBe(false);
     });
 
-    it('Copy copies the current selection to the clipboard', async () => {
+    it('Copy is disabled when the selection snapshot is empty', async () => {
         const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-2');
         const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-2');
         const term = lastTerm();
-        (term as unknown as { selectedText: string }).selectedText = 'abc';
         rightClick(term);
 
+        const copy = menuItem('Copy')!;
+        expect(copy.classList.contains('disabled')).toBe(true);
+        expect(copy.getAttribute('aria-disabled')).toBe('true');
+
+        copy.click();
+        // No automatic/explicit copy was queued for the empty snapshot.
+        expect(clipboardController.pendingCount).toBe(0);
+    });
+
+    it('Copy uses the selection snapshot taken when the menu opened', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-3');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-3');
+        const term = lastTerm();
+        term.selectedText = 'snapshotted';
+        rightClick(term);
+
+        // Change the live selection after the menu opened (right-click must
+        // not replace it, but a stale read must never reach the clipboard).
+        term.selectedText = 'changed';
+
+        // The menu's Copy routes to the shared singleton controller, whose
+        // native write is the WriteClipboard binding — observe that directly.
         menuItem('Copy')!.click();
-        expect(writeText).toHaveBeenCalledWith('abc');
+        await new Promise(r => setTimeout(r, 0));
+        // The explicit copy carries the snapshot, not the current selection.
+        expect(WriteClipboard).toHaveBeenCalledWith('snapshotted');
+        expect(WriteClipboard).not.toHaveBeenCalledWith('changed');
+    });
+
+    it('Copy is enabled when the selection snapshot is non-empty', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-3b');
+        const term = lastTerm();
+        term.selectedText = 'abc';
+        rightClick(term);
+
+        const copy = menuItem('Copy')!;
+        expect(copy.classList.contains('disabled')).toBe(false);
     });
 
     it('Paste routes clipboard text through term.paste to App.Write (end-to-end)', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-3');
+        createAndWireTerminal(container, 'sid-ctx-4');
         const term = lastTerm();
-        readText.mockResolvedValue('ls -la');
+        ReadClipboard.mockResolvedValue('ls -la');
         rightClick(term);
 
         const writeCallsBefore = Write.mock.calls.length;
         menuItem('Paste')!.click();
-        await new Promise(r => setTimeout(r, 10)); // let readClipboard() async chain complete
+        await new Promise(r => setTimeout(r, 10)); // let the read chain complete
 
-        expect(readText).toHaveBeenCalled();
-        expect((term as unknown as { pasted: string[] }).pasted).toContain('ls -la');
+        expect(ReadClipboard).toHaveBeenCalledTimes(1);
+        // Exactly one term.paste call.
+        expect(term.pasted).toHaveLength(1);
+        expect(term.pasted[0]).toBe('ls -la');
         // The pasted text reached the Go backend via App.Write as base64.
         const base64 = btoa(unescape(encodeURIComponent('ls -la')));
         expect(Write).toHaveBeenCalledTimes(writeCallsBefore + 1);
-        expect(Write).toHaveBeenLastCalledWith('sid-ctx-3', base64);
+        expect(Write).toHaveBeenLastCalledWith('sid-ctx-4', base64);
     });
 
-    it('Paste with an empty clipboard is a no-op (no term.paste, no Write)', async () => {
-        const { createAndWireTerminal } = await import('./xterm');
-        const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-4');
-        const term = lastTerm();
-        readText.mockResolvedValue('');
-        ReadClipboard.mockResolvedValue(''); // both layers empty → no-op
-        rightClick(term);
-
-        const writeCallsBefore = Write.mock.calls.length;
-        menuItem('Paste')!.click();
-        await new Promise(r => setTimeout(r, 10));
-
-        expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
-        expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
-    });
-
-    it('Paste with an unsupported clipboard API is a no-op when Go also fails', async () => {
+    it('Paste with an empty clipboard is a no-op (no term.paste, no Write, no error)', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-5');
         const term = lastTerm();
-        // readText rejects (unsupported / permission denied).
-        readText.mockRejectedValue(new Error('denied'));
-        ReadClipboard.mockRejectedValue(new Error('no clipboard tool'));
+        ReadClipboard.mockResolvedValue('');
+        rightClick(term);
+
+        const writeCallsBefore = Write.mock.calls.length;
+        const writtenBefore = term.written.length;
+        menuItem('Paste')!.click();
+        await new Promise(r => setTimeout(r, 10));
+
+        expect(term.pasted).toHaveLength(0);
+        expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
+        // A successful empty clipboard must not surface an error line.
+        expect(term.written.length).toBe(writtenBefore);
+    });
+
+    it('Paste with a rejected native read shows a visible clipboard: error and no term.paste', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-6');
+        const term = lastTerm();
+        ReadClipboard.mockRejectedValue('clipboard: no_tool: no clipboard tool installed');
         rightClick(term);
 
         const writeCallsBefore = Write.mock.calls.length;
         menuItem('Paste')!.click();
         await new Promise(r => setTimeout(r, 10));
 
-        expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
+        expect(term.pasted).toHaveLength(0);
         expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
-    });
-
-    it('Paste falls back to Go ReadClipboard when web Clipboard API rejects', async () => {
-        const { createAndWireTerminal } = await import('./xterm');
-        const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-fb1');
-        const term = lastTerm();
-        readText.mockRejectedValue(new Error('NotAllowedError'));
-        ReadClipboard.mockResolvedValue('hello from go');
-        rightClick(term);
-
-        menuItem('Paste')!.click();
-        await new Promise(r => setTimeout(r, 10));
-
-        expect(ReadClipboard).toHaveBeenCalled();
-        expect((term as unknown as { pasted: string[] }).pasted).toContain('hello from go');
-    });
-
-    it('Paste falls back to Go ReadClipboard when web Clipboard API returns empty', async () => {
-        const { createAndWireTerminal } = await import('./xterm');
-        const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-fb2');
-        const term = lastTerm();
-        readText.mockResolvedValue('');
-        ReadClipboard.mockResolvedValue('world from go');
-        rightClick(term);
-
-        menuItem('Paste')!.click();
-        await new Promise(r => setTimeout(r, 10));
-
-        expect(ReadClipboard).toHaveBeenCalled();
-        expect((term as unknown as { pasted: string[] }).pasted).toContain('world from go');
-    });
-
-    it('Paste with both web and Go clipboard failing is a no-op', async () => {
-        const { createAndWireTerminal } = await import('./xterm');
-        const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-fb3');
-        const term = lastTerm();
-        readText.mockRejectedValue(new Error('denied'));
-        ReadClipboard.mockRejectedValue(new Error('xclip not found'));
-        rightClick(term);
-
-        const writeCallsBefore = Write.mock.calls.length;
-        menuItem('Paste')!.click();
-        await new Promise(r => setTimeout(r, 10));
-
-        expect((term as unknown as { pasted: string[] }).pasted).toHaveLength(0);
-        expect(Write).toHaveBeenCalledTimes(writeCallsBefore);
+        // The typed error is surfaced in the terminal (spec §6.5 format).
+        const all = term.written.join('');
+        expect(all).toContain('clipboard: no_tool');
     });
 
     it('Clear calls term.clear()', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-6');
-        const term = lastTerm();
-        rightClick(term);
-
-        expect((term as unknown as { clearCalls: number }).clearCalls).toBe(0);
-        menuItem('Clear')!.click();
-        expect((term as unknown as { clearCalls: number }).clearCalls).toBe(1);
-    });
-
-    it('clicking an outside pointer target dismisses the menu', async () => {
-        const { createAndWireTerminal } = await import('./xterm');
-        const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-7');
         const term = lastTerm();
         rightClick(term);
-        expect(menuInDom()).toBe(true);
 
-        // Simulate a pointer interaction outside the menu. jsdom does not
-        // define PointerEvent, so a MouseEvent with the same type triggers the
-        // capture-phase `pointerdown` listener (the handler only reads e.target).
-        document.body.dispatchEvent(
-            new MouseEvent('pointerdown', { bubbles: true, cancelable: true }),
-        );
-        expect(menuInDom()).toBe(false);
+        expect(term.clearCalls).toBe(0);
+        menuItem('Clear')!.click();
+        expect(term.clearCalls).toBe(1);
     });
 
-    it('Escape key dismisses the menu', async () => {
+    it('Escape dismisses the menu and restores focus for the active terminal', async () => {
         const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-8');
         const container = document.createElement('div');
         createAndWireTerminal(container, 'sid-ctx-8');
         const term = lastTerm();
@@ -517,40 +464,112 @@ describe('wireIO — right-click context menu (Copy / Paste / Clear)', () => {
 
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         expect(menuInDom()).toBe(false);
+        // Focus restored because this terminal is still the active sid.
+        expect(term.focused).toBe(true);
     });
 
-    it('dispose() removes the listener so a later right-click does nothing', async () => {
+    it('clicking outside the menu dismisses it and restores focus when current', async () => {
         const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-9');
         const container = document.createElement('div');
-        const wired = createAndWireTerminal(container, 'sid-ctx-9');
+        createAndWireTerminal(container, 'sid-ctx-9');
         const term = lastTerm();
-
-        // First right-click: menu appears and the terminal is focused.
         rightClick(term);
         expect(menuInDom()).toBe(true);
+
+        // A pointerdown outside the menu (jsdom has no PointerEvent; the
+        // handler only reads e.target).
+        document.body.dispatchEvent(
+            new MouseEvent('pointerdown', { bubbles: true, cancelable: true }),
+        );
+        expect(menuInDom()).toBe(false);
         expect(term.focused).toBe(true);
-        dismissAllMenus();
+    });
+
+    it('Copy restores focus after the menu closes', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-10');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-10');
+        const term = lastTerm();
+        term.selectedText = 'sel';
+        rightClick(term);
+
+        menuItem('Copy')!.click();
+        expect(menuInDom()).toBe(false);
+        expect(term.focused).toBe(true);
+    });
+
+    it('does NOT restore focus for a terminal that is no longer active', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('other');
+        const container = document.createElement('div');
+        createAndWireTerminal(container, 'sid-ctx-11');
+        const term = lastTerm();
+        rightClick(term);
+
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(menuInDom()).toBe(false);
+        // This terminal is not the active sid → focus must not be forced.
+        expect(term.focused).toBe(false);
+    });
+
+    it('dispose() invalidates pending operations and a later right-click does nothing', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const { clipboardController } = await import('./clipboard/controller');
+        clipboardController.setActiveSid('sid-ctx-12');
+        const container = document.createElement('div');
+        const wired = createAndWireTerminal(container, 'sid-ctx-12');
+        const term = lastTerm();
+
+        rightClick(term);
+        expect(menuInDom()).toBe(true);
 
         wired.dispose();
+        // Disposal retired the terminal: the active sid was cleared and any
+        // pending automatic copies were dropped.
+        expect(clipboardController.getActiveSid()).not.toBe('sid-ctx-12');
 
-        // Second right-click after dispose: no menu, and focus is not re-set
-        // (the handler has been detached from the element).
+        // A second right-click after dispose: no menu appears.
         term.focused = false;
         rightClick(term);
         expect(menuInDom()).toBe(false);
         expect(term.focused).toBe(false);
     });
 
+    it('stale paste result is discarded after dispose (no term.paste)', async () => {
+        const { createAndWireTerminal } = await import('./xterm');
+        const container = document.createElement('div');
+        const wired = createAndWireTerminal(container, 'sid-ctx-13');
+        const term = lastTerm();
+        // A slow native read that resolves after dispose.
+        let resolveRead: (v: string) => void = () => undefined;
+        ReadClipboard.mockImplementation(() => new Promise<string>(res => { resolveRead = res; }));
+
+        rightClick(term);
+        menuItem('Paste')!.click();
+        await new Promise(r => setTimeout(r, 0));
+        wired.dispose();
+        resolveRead('late text');
+        await new Promise(r => setTimeout(r, 10));
+
+        // The stale result must never reach term.paste.
+        expect(term.pasted).toHaveLength(0);
+    });
+
     it('keyboard paste regression: term.emitData still writes base64 to App.Write', async () => {
         const { createAndWireTerminal } = await import('./xterm');
         const container = document.createElement('div');
-        createAndWireTerminal(container, 'sid-ctx-10');
+        createAndWireTerminal(container, 'sid-ctx-14');
         const term = lastTerm();
         const writeCallsBefore = Write.mock.calls.length;
 
         term.emitData('X');
 
         expect(Write).toHaveBeenCalledTimes(writeCallsBefore + 1);
-        expect(Write).toHaveBeenLastCalledWith('sid-ctx-10', btoa('X'));
+        expect(Write).toHaveBeenLastCalledWith('sid-ctx-14', btoa('X'));
     });
 });

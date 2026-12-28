@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/scottluo/xssh/internal/clipboard"
 	"github.com/scottluo/xssh/internal/sshmgr"
 	"github.com/scottluo/xssh/internal/store"
 )
@@ -27,9 +28,10 @@ func newTestApp(t *testing.T) *App {
 	windowShow = func(context.Context) {}
 	t.Cleanup(func() { windowShow = oldWindowShow })
 	return &App{
-		ctx:    context.Background(),
-		dbPath: filepath.Join(dir, "xssh.db"),
-		mgr:    sshmgr.NewManager(),
+		ctx:       context.Background(),
+		dbPath:    filepath.Join(dir, "xssh.db"),
+		mgr:       sshmgr.NewManager(),
+		clipboard: clipboard.NewService(),
 	}
 }
 
@@ -428,9 +430,9 @@ func TestApp_DomReady(t *testing.T) {
 // TestIsWrongKeyErr verifies the error detection helper.
 func TestIsWrongKeyErr(t *testing.T) {
 	tests := []struct {
-		name    string
-		err     error
-		want    bool
+		name string
+		err  error
+		want bool
 	}{
 		{"nil error", nil, false},
 		{"wrong passphrase", errContains("wrong passphrase"), true},

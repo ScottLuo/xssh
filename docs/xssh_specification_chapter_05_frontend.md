@@ -127,6 +127,7 @@ import { FitAddon } from "@xterm/addon-fit";
 function createTerminal(container: HTMLDivElement): { term: Terminal, fit: FitAddon } {
     const term = new Terminal({
         cursorBlink: true,
+        rightClickSelectsWord: false,
         fontSize: 14,
         fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
         theme: {
@@ -205,61 +206,61 @@ When a tab is closed:
 3. Remove the container div from the DOM
 4. Call `CloseTab(sessionId)`
 
-### 5.5.6 Right-Click Context Menu (Copy / Paste / Clear)
+### 5.5.6 The context menu preserves selection and terminal state
 
-xterm.js is a headless renderer: it does not draw its own OS context menu. It
-only renders to a DOM element and focuses a hidden internal `<textarea>` so that
-keyboard events (typing and the native browser `paste` event for `Ctrl/Cmd+V`)
-reach it. Because `rightClickSelectsWord` is enabled, a right-click is otherwise
-hijacked to select the word under the cursor and the native menu is suppressed —
-so there was no discoverable way to paste.
+xterm.js does not provide an OS context menu, so `wireIO` installs a
+`contextmenu` listener on the terminal element. The terminal is created with
+`rightClickSelectsWord: false`; equivalently, the required setting is
+`rightClickSelectsWord=false`. Right-clicking therefore does not replace the
+existing selection or call `term.focus()` before the menu opens.
 
-To fix this, `wireIO` attaches a `contextmenu` listener on the terminal element
-(`term.element`, falling back to the container). On a right-click it:
+The handler suppresses the native browser menu with `preventDefault()`, snapshots
+`term.getSelection()` when the menu opens, and displays the custom
+`.xssh-ctx-menu` at the cursor with Copy, Paste, and Clear items. Copy always
+uses that snapshot rather than reading a selection that right-click may have
+changed. Copy is disabled when the snapshot is empty; Paste and Clear retain
+their own lifecycle and error handling. Menu positioning is clamped to the
+viewport, and styles remain in `styles.css`.
 
-1. **Suppresses** the native menu (`e.preventDefault()`).
-2. **Re-focuses** the terminal (`term.focus()`) so that subsequent keyboard
-   paste (`Ctrl/Cmd+V`) is reliable even after the user has interacted with the
-   host panel or tab strip.
-3. **Shows** a small custom menu (`.xssh-ctx-menu`) at the cursor with three
-   items:
-   - **Copy** — `copyToClipboard(term.getSelection())` (consistent with the
-     auto-copy-on-selection path; the right-click-selected word is copied).
-   - **Paste** — `readClipboard().then(t => t && term.paste(t))`. This routes
-     the text through xterm's native `paste()` pipeline, which emits the
-     `onData` event → the base64 encoder → `App.Write`, so **no other I/O code
-     changes**. An empty or unreadable clipboard is a no-op.
-   - **Clear** — `term.clear()`.
+#### Copy requests share one coordinator
 
-#### Clipboard Read Fallback Strategy
+All terminal copy requests use the shared `ClipboardGateway`, which calls the
+individually exported generated `WriteClipboard` binding. Browser clipboard
+fallbacks are not used. Automatic copies complete on pointer-up for mouse
+selections; a short debounce applies only to keyboard-driven selection changes.
+Intermediate `onSelectionChange` events during a mouse drag update state only
+and do not queue a write.
 
-The Web Clipboard API (`navigator.clipboard.readText`) is unreliable in
-Wails webviews (WebkitGTK, WebView2) due to transient user-activation
-requirements and permission handling. `readClipboard()` therefore uses a
-**two-layer fallback**:
+The application-wide `ClipboardController` accepts automatic copies only from
+the active terminal. Pending automatic requests use latest-request-wins
+arbitration, while all copy requests are serialized across tabs in FIFO order.
+An explicit Copy cancels pending automatic requests. It remains queued behind
+any native write that is already running, so the explicit value is written last.
+Tab closure, terminal switching, and disposal invalidate pending frontend work;
+late completions cannot update the UI or start another operation.
 
-| Layer | Method | When used |
-|-------|--------|-----------|
-| 1 | `navigator.clipboard.readText()` | Fastest; works on modern WebView2. |
-| 2 | Go backend `ReadClipboard()` (native tools: `pbpaste` / `xclip` / `xsel` / `wl-paste` / `PowerShell Get-Clipboard`) | Falls back when Layer 1 rejects or returns empty. |
+#### Paste reads are lifecycle-safe and visible on failure
 
-If **both** layers fail (e.g. no clipboard tool installed), paste is a silent
-no-op — matching the pre-fix behavior for truly empty or inaccessible
-clipboards.
+Each Paste request creates a per-terminal operation token and calls
+`ClipboardGateway.ReadClipboard`, which invokes the generated `ReadClipboard`
+binding. The native read has a timeout and ordered fallback after a definite
+execution failure. A result is applied only if its token is still current; close,
+hide, or supersession makes the result stale and suppresses it.
 
-The menu is dismissed on any outside pointer interaction (capture-phase
-`pointerdown` on `document`), on the `Escape` key, or when `dispose()` is
-called.
+An empty string returned successfully is different from an error. A current
+successful read produces exactly one `term.paste(text)` call. A failed or stale
+read never calls `term.paste`; failures produce a visible terminal, tab, or
+status notification error. The resulting text follows the existing
+`term.onData` → base64 `App.Write` path, which remains the only SSH input route.
 
-> **Keyboard equivalence**: `Ctrl/Cmd+V` (the native `paste` event on the
-> internal textarea) performs the same paste when the terminal is focused; the
-> right-click menu is the discoverable, focus-independent affordance.
+#### Menu cleanup restores focus without reviving stale terminals
 
-> **Design choice**: `rightClickSelectsWord` is kept `true` to minimize behavior
-> change — a right-click both selects the word *and* opens the menu, and the
-> menu's **Copy** uses `getSelection()` so the word is copied. The menu's
-> positioning is clamped to the viewport; styles live in `styles.css`
-> (`.xssh-ctx-menu` / `.xssh-ctx-item`).
+The menu is dismissed on an outside pointer interaction (capture-phase
+`pointerdown` on `document`), on `Escape`, or during disposal. After Copy, Paste,
+Clear, Escape, or outside-click cleanup, focus returns only to the same terminal
+when it is still current, visible, and usable. Stale, hidden, or disposed
+terminals are never refocused. Disposal does not focus the disposed terminal;
+`tabs.ts` focuses a remaining active tab when one exists.
 
 ## 5.6 Frontend File Structure
 
@@ -273,8 +274,11 @@ frontend/
 └── src/
     ├── main.ts          // Entry point: passphrase → hosts → tabs
     ├── hosts.ts         // Host card rendering, CRUD modals, hosts:updated listener
-    ├── tabs.ts          // TabManager: open/close/switch, keyboard nav
-    ├── xterm.ts         // createTerminal, wireIO (rAF coalescing, resize, cleanup)
+    ├── tabs.ts          // TabManager: active-tab and terminal lifecycle coordination
+    ├── xterm.ts         // createTerminal, selection/menu/paste integration, wireIO
+    ├── clipboard/
+    │   ├── gateway.ts   // ClipboardGateway: generated Wails read/write bindings
+    │   └── controller.ts // ClipboardController: FIFO queue and arbitration
     ├── passphrase.ts    // First-run SetupDB / subsequent-run UnlockDB UI
     ├── types.ts         // Shared TypeScript types (Host, TabEntry, OPEN_TAB_EVENT)
     ├── styles.css       // Dark theme, layout, host cards, tab strip, modal
@@ -300,6 +304,8 @@ import {
     Write,
     Resize,
     CloseTab,
+    ReadClipboard,
+    WriteClipboard,
     UnlockDB,
     SetupDB,
     GetSettings,
