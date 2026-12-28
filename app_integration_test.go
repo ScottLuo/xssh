@@ -26,9 +26,9 @@ import (
 // sshTestServer is a minimal in-process SSH server that accepts password auth
 // and echoes stdin to stdout on shell sessions.
 type sshTestServer struct {
-	ln     net.Listener
+	ln      net.Listener
 	hostKey ssh.Signer
-	wg     sync.WaitGroup
+	wg      sync.WaitGroup
 }
 
 func newSSHTestServer(t *testing.T) *sshTestServer {

@@ -8,7 +8,6 @@ import (
 	"github.com/scottluo/xssh/internal/store"
 )
 
-
 // TestApp_SaveHost_Success verifies SaveHost persists the host and emits
 // the hosts:updated event (TC-APP-002).
 func TestApp_SaveHost_Success(t *testing.T) {

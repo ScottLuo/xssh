@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"github.com/scottluo/xssh/internal/clipboard"
 	"github.com/scottluo/xssh/internal/sshmgr"
 	"github.com/scottluo/xssh/internal/store"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -26,13 +26,14 @@ var windowShow = wailsRuntime.WindowShow
 
 // App is the Wails application struct that exposes binding methods to the frontend.
 type App struct {
-	ctx      context.Context
-	db       *store.EncryptedDB
-	hosts    *store.HostRepo
-	settings *store.SettingsRepo
-	mgr      *sshmgr.Manager
-	dbPath   string
-	salt     []byte
+	ctx       context.Context
+	db        *store.EncryptedDB
+	hosts     *store.HostRepo
+	settings  *store.SettingsRepo
+	mgr       *sshmgr.Manager
+	clipboard *clipboard.Service
+	dbPath    string
+	salt      []byte
 }
 
 // NewApp creates a new App instance with the data directory resolved and
@@ -40,8 +41,9 @@ type App struct {
 func NewApp() *App {
 	dataDir := resolveDataDir()
 	app := &App{
-		dbPath: filepath.Join(dataDir, "xssh.db"),
-		mgr:    sshmgr.NewManager(),
+		dbPath:    filepath.Join(dataDir, "xssh.db"),
+		mgr:       sshmgr.NewManager(),
+		clipboard: clipboard.NewService(),
 	}
 	// Try to read existing salt; if none, the app is in "setup needed" state.
 	if salt, err := store.ReadSalt(dataDir); err == nil {
@@ -99,6 +101,9 @@ func (a *App) startup(ctx context.Context) {
 // shutdown is called when the app is closing (Wails lifecycle hook).
 func (a *App) shutdown(ctx context.Context) {
 	log.Printf("xssh: shutting down")
+	if a.clipboard != nil {
+		a.clipboard.Close()
+	}
 	a.mgr.CloseAll(ctx)
 	if a.db != nil {
 		if err := a.db.Close(); err != nil {
@@ -203,45 +208,20 @@ func (a *App) CloseTab(sid string) error {
 	return a.mgr.CloseTab(a.ctx, sid)
 }
 
-// ReadClipboard returns the current system clipboard text using platform-native
-// clipboard utilities. This is used as a fallback when the Web Clipboard API
-// is unavailable or rejects in the Wails webview.
-//
-// Platform tools:
-//   - macOS:   pbpaste
-//   - Windows: powershell -Command Get-Clipboard
-//   - Linux:   wl-paste (Wayland) → xclip → xsel (X11)
+// ReadClipboard delegates to the native clipboard service.
 func (a *App) ReadClipboard() (string, error) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("pbpaste")
-	case "windows":
-		cmd = exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard")
-	default: // linux
-		switch {
-		case toolExists("wl-paste"):
-			cmd = exec.Command("wl-paste")
-		case toolExists("xclip"):
-			cmd = exec.Command("xclip", "-selection", "clipboard", "-o")
-		case toolExists("xsel"):
-			cmd = exec.Command("xsel", "--clipboard", "--output")
-		default:
-			return "", fmt.Errorf("no clipboard tool found (tried wl-paste, xclip, xsel)")
-		}
+	if a.clipboard == nil {
+		return "", clipboard.ErrClosed
 	}
-
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("read clipboard: %w", err)
-	}
-	return string(out), nil
+	return a.clipboard.Read(a.ctx)
 }
 
-// toolExists checks whether the given executable is available on the PATH.
-func toolExists(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
+// WriteClipboard delegates a Unicode string to the native clipboard service.
+func (a *App) WriteClipboard(text string) error {
+	if a.clipboard == nil {
+		return clipboard.ErrClosed
+	}
+	return a.clipboard.Write(a.ctx, text)
 }
 
 // UnlockDB unlocks the encrypted database with the given passphrase.

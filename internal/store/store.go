@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	scryptN  = 32768 // 2^15
-	scryptR  = 8
-	scryptP  = 1
-	keyLen   = 32
-	saltLen  = 32
+	scryptN = 32768 // 2^15
+	scryptR = 8
+	scryptP = 1
+	keyLen  = 32
+	saltLen = 32
 )
 
 // ErrNoPassphrase is returned when Open is called with a nil passphrase on a non-existent DB.
