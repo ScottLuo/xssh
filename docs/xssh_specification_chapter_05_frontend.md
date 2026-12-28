@@ -286,6 +286,8 @@ frontend/
 
 Wails v2 auto-generates **individual exported functions** in `frontend/wailsjs/go/main/App.js` and `frontend/wailsjs/go/main/App.d.ts`, and in `frontend/wailsjs/runtime/runtime.js` and `frontend/wailsjs/runtime/runtime.d.ts`. These files are **auto-regenerated on every `wails build`** and must not be hand-edited.
 
+> **Unit-testing note**: two binding variants exist in this repo's history — hand-written stubs (canonical on `main`, with an in-memory event registry and `window.runtime &&` guards) and stock Wails-regenerated bindings (the vendored Lea Anthony runtime, which delegates everything to `window.runtime`, absent under jsdom). The unit tests in `frontend/wailsjs/wailsjs.test.ts` are **variant-agnostic**: they install a `window.runtime` mock harness (simulating the Wails webview) before importing each module, and assert contract-level behavior (per-listener unsubscribe closure, bulk `EventsOff`, `EventsEmit` dispatch, Log/Window delegation) that must survive regeneration. Any future regeneration of `frontend/wailsjs` must keep this contract — in particular `EventsOn` must return a per-listener unsubscribe closure (see ch.06 §6.8), or a thin adapter must be added in a non-regenerated file (e.g. `src/runtime.ts`) to restore it.
+
 The binding pattern is individual named-function exports — **not** a class or a const object:
 
 ```typescript
