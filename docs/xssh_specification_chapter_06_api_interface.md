@@ -140,34 +140,37 @@ func (a *App) CloseTab(sid string) error {
 
 ```go
 func (a *App) ReadClipboard() (string, error) {
-    // Platform-specific clipboard tools:
-    //   macOS:   pbpaste
-    //   Windows: powershell -NoProfile -Command Get-Clipboard
-    //   Linux:   wl-paste → xclip → xsel (first found wins)
-    var cmd *exec.Cmd
     switch runtime.GOOS {
     case "darwin":
-        cmd = exec.Command("pbpaste")
+        return runClipboardCmd(exec.Command("pbpaste"))
     case "windows":
-        cmd = exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard")
-    default:
-        // ...
+        return runClipboardCmd(exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard"))
+    default: // linux
+        return a.readClipboardLinux()
     }
-    out, err := cmd.Output()
-    if err != nil {
-        return "", fmt.Errorf("read clipboard: %w", err)
-    }
-    return string(out), nil
 }
+
+// readClipboardLinux:
+//   1. If DISPLAY is set → pure-Go X11 selection reader (internal/clipboard,
+//      BurntSushi/xgb, no cgo, no external tools). Tries CLIPBOARD first,
+//      then PRIMARY selection. Bounded by a 3s timeout context.
+//   2. Otherwise (or on reader failure) → CLI tools fallback:
+//      wl-paste → xclip → xsel (first found wins).
 ```
 
 **Purpose**: Provides a reliable native clipboard read as a fallback when the
 Web Clipboard API (`navigator.clipboard.readText`) rejects or returns empty in
 the Wails webview. The frontend calls this only after Layer 1 (Web API) fails.
+On Linux/X11, the primary path is a **pure-Go X11 selection reader** that
+speaks the X selection protocol directly (no cgo, no external CLI tools).
 
 **Error cases**:
-- No clipboard tool found on PATH → `"no clipboard tool found (tried wl-paste, xclip, xsel)"`
+- Headless/no clipboard source (X11 reader unusable AND no CLI tool on PATH) →
+  `"no clipboard source available (X11 reader unusable, tried wl-paste, xclip, xsel)"`
 - Tool execution error → `"read clipboard: <detail>"`
+- X11 reader internal errors (`ErrNoDisplay`, `ErrEmptySelection`, timeout) →
+  logged and handled by the CLI-tool fallback; never propagated to the caller
+  unless all sources fail.
 
 #### `UnlockDB`
 

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -10,11 +11,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
+	"github.com/scottluo/xssh/internal/clipboard"
 	"github.com/scottluo/xssh/internal/sshmgr"
 	"github.com/scottluo/xssh/internal/store"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+// clipboardReadTimeout bounds the pure-Go X11 clipboard read so a wedged
+// X server can never stall the paste operation longer than this.
+const clipboardReadTimeout = 3 * time.Second
 
 // emitEvent is the function used to emit Wails events. It can be overridden
 // in tests to capture events without a live Wails runtime context.
@@ -203,34 +210,61 @@ func (a *App) CloseTab(sid string) error {
 	return a.mgr.CloseTab(a.ctx, sid)
 }
 
-// ReadClipboard returns the current system clipboard text using platform-native
-// clipboard utilities. This is used as a fallback when the Web Clipboard API
-// is unavailable or rejects in the Wails webview.
+// ReadClipboard returns the current system clipboard text. This is used as a
+// fallback when the Web Clipboard API is unavailable or rejects in the Wails
+// webview.
 //
-// Platform tools:
+// Platform strategy:
 //   - macOS:   pbpaste
 //   - Windows: powershell -Command Get-Clipboard
-//   - Linux:   wl-paste (Wayland) → xclip → xsel (X11)
+//   - Linux X11/XWayland: pure-Go X11 selection reader first (no external
+//     tools needed, see internal/clipboard); CLI tools (wl-paste, xclip, xsel)
+//     only as fallback for Wayland-only sessions or reader failures.
 func (a *App) ReadClipboard() (string, error) {
-	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("pbpaste")
+		return runClipboardCmd(exec.Command("pbpaste"))
 	case "windows":
-		cmd = exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard")
+		return runClipboardCmd(exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard"))
 	default: // linux
-		switch {
-		case toolExists("wl-paste"):
-			cmd = exec.Command("wl-paste")
-		case toolExists("xclip"):
-			cmd = exec.Command("xclip", "-selection", "clipboard", "-o")
-		case toolExists("xsel"):
-			cmd = exec.Command("xsel", "--clipboard", "--output")
-		default:
-			return "", fmt.Errorf("no clipboard tool found (tried wl-paste, xclip, xsel)")
+		return a.readClipboardLinux()
+	}
+}
+
+// readClipboardLinux implements the Linux clipboard read strategy:
+// pure-Go X11 reader first (when a display is available), CLI tools as fallback.
+func (a *App) readClipboardLinux() (string, error) {
+	if os.Getenv("DISPLAY") != "" {
+		ctx, cancel := context.WithTimeout(a.ctx, clipboardReadTimeout)
+		text, err := clipboard.NewReader().Read(ctx)
+		cancel()
+		if err == nil {
+			log.Printf("xssh: clipboard: pure-Go X11 reader succeeded")
+			return text, nil
 		}
+		if !errors.Is(err, clipboard.ErrNoDisplay) && !errors.Is(err, clipboard.ErrEmptySelection) {
+			// Unexpected failure; log but still try CLI fallback.
+			log.Printf("xssh: clipboard: X11 reader failed: %v; falling back to CLI tools", err)
+		}
+	} else {
+		log.Printf("xssh: clipboard: DISPLAY not set; using CLI tools only")
 	}
 
+	// Fallback: native CLI tools (Wayland wl-paste, X11 xclip/xsel).
+	switch {
+	case toolExists("wl-paste"):
+		return runClipboardCmd(exec.Command("wl-paste"))
+	case toolExists("xclip"):
+		return runClipboardCmd(exec.Command("xclip", "-selection", "clipboard", "-o"))
+	case toolExists("xsel"):
+		return runClipboardCmd(exec.Command("xsel", "--clipboard", "--output"))
+	default:
+		return "", fmt.Errorf("no clipboard source available (X11 reader unusable, tried wl-paste, xclip, xsel)")
+	}
+}
+
+// runClipboardCmd executes the given command and returns its stdout output.
+func runClipboardCmd(cmd *exec.Cmd) (string, error) {
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("read clipboard: %w", err)

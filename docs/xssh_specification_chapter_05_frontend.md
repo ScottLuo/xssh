@@ -241,11 +241,20 @@ requirements and permission handling. `readClipboard()` therefore uses a
 | Layer | Method | When used |
 |-------|--------|-----------|
 | 1 | `navigator.clipboard.readText()` | Fastest; works on modern WebView2. |
-| 2 | Go backend `ReadClipboard()` (native tools: `pbpaste` / `xclip` / `xsel` / `wl-paste` / `PowerShell Get-Clipboard`) | Falls back when Layer 1 rejects or returns empty. |
+| 2 | Go backend `ReadClipboard()` | Falls back when Layer 1 rejects or returns empty. |
 
-If **both** layers fail (e.g. no clipboard tool installed), paste is a silent
-no-op — matching the pre-fix behavior for truly empty or inaccessible
-clipboards.
+The Go backend (`ReadClipboard`) itself uses a platform strategy:
+
+| Platform | Method | Notes |
+|----------|--------|-------|
+| macOS | `pbpaste` (native tool) | Always available on macOS. |
+| Windows | `powershell -NoProfile -Command Get-Clipboard` | Always available on Windows. |
+| Linux (X11/XWayland, `DISPLAY` set) | **Pure-Go X11 selection reader** (`internal/clipboard`, `BurntSushi/xgb`, no cgo) | Tries CLIPBOARD first, then PRIMARY selection. **No external tools required.** |
+| Linux (Wayland-only or reader failure) | CLI tools: `wl-paste` → `xclip` → `xsel` (first found wins) | Fallback for Wayland-only sessions or when the pure-Go reader cannot connect. |
+
+If **all** layers fail (e.g. headless Linux with no clipboard source), paste
+is a silent no-op — matching the pre-fix behavior for truly empty or
+inaccessible clipboards.
 
 The menu is dismissed on any outside pointer interaction (capture-phase
 `pointerdown` on `document`), on the `Escape` key, or when `dispose()` is

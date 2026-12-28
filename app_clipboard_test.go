@@ -29,7 +29,8 @@ func TestToolExists(t *testing.T) {
 }
 
 // TestApp_ReadClipboard_NoTool verifies ReadClipboard returns an error when no
-// clipboard tool is available (Linux with empty PATH).
+// clipboard tool is available (Linux with empty PATH and no DISPLAY, so the
+// pure-Go X11 reader path is skipped).
 func TestApp_ReadClipboard_NoTool(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("platform-specific test, skipping on %s", runtime.GOOS)
@@ -39,9 +40,11 @@ func TestApp_ReadClipboard_NoTool(t *testing.T) {
 
 	// Set PATH to a directory that contains no clipboard tools.
 	emptyDir := t.TempDir()
-	oldPath := os.Getenv("PATH")
-	os.Setenv("PATH", emptyDir)
-	defer os.Setenv("PATH", oldPath)
+	t.Setenv("PATH", emptyDir)
+
+	// Clear DISPLAY so the pure-Go X11 reader is not attempted; this keeps
+	// the test hermetic on machines that have a live X server.
+	t.Setenv("DISPLAY", "")
 
 	_, err := a.ReadClipboard()
 	if err == nil {
@@ -70,9 +73,10 @@ func TestApp_ReadClipboard_LinuxXclip(t *testing.T) {
 	// Set PATH to ONLY the toolDir so that:
 	//   - toolExists("wl-paste") → false (not in toolDir)
 	//   - toolExists("xclip")   → true  (our fake is in toolDir)
-	oldPath := os.Getenv("PATH")
-	os.Setenv("PATH", toolDir)
-	defer os.Setenv("PATH", oldPath)
+	// Also clear DISPLAY so the pure-Go X11 reader is not attempted,
+	// keeping this test hermetic on machines with a live X server.
+	t.Setenv("PATH", toolDir)
+	t.Setenv("DISPLAY", "")
 
 	text, err := a.ReadClipboard()
 	if err != nil {
