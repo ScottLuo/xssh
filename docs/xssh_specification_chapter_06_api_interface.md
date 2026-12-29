@@ -163,14 +163,19 @@ uses no browser clipboard fallback.
 The native contract is as follows:
 
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
-  PowerShell clipboard tools; Linux supports Wayland (`wl-paste`/`wl-copy`)
-  and X11 adapters. On X11 the adapter chain starts with a **pure-Go X11
-  selection reader** (`internal/clipboard`, `BurntSushi/xgb`, no cgo, no
-  external CLI tools — tries the CLIPBOARD selection first, then PRIMARY).
-  This adapter handles both reads (via the X11 protocol) and writes (via
-  `xclip -silent`). If no X11 display is reachable, it falls back to `xsel`.
-  This means paste works in X11/XWayland sessions even without any clipboard
-  tool installed.
+  PowerShell clipboard tools; Linux detects the session and builds an ordered
+  adapter chain:
+  - **Wayland + XWayland** (`XDG_SESSION_TYPE=wayland` + `DISPLAY` set):
+    `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
+  - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader → `xsel`.
+  - **Pure Wayland** (`XDG_SESSION_TYPE=wayland`, no `DISPLAY`):
+    `wl-paste`/`wl-copy` only.
+
+  The **pure-Go X11 selection reader** (`internal/clipboard`, `BurntSushi/xgb`,
+  no cgo, no external CLI tools — tries CLIPBOARD then PRIMARY) handles both
+  reads (via the X11 protocol) and writes (via `xclip -silent`). Because
+  XWayland is a full X server, this reader works on Wayland desktops with
+  XWayland, so paste functions even when `wl-clipboard` is not installed.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.

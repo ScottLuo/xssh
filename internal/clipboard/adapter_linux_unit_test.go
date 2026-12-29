@@ -147,6 +147,7 @@ func TestPlatformAdapters_X11Session(t *testing.T) {
 }
 
 func TestPlatformAdapters_WaylandSession(t *testing.T) {
+	// Pure Wayland: no DISPLAY set, so only wl-paste/wl-copy.
 	t.Setenv("XDG_SESSION_TYPE", "wayland")
 	t.Setenv("DISPLAY", "")
 
@@ -156,6 +157,27 @@ func TestPlatformAdapters_WaylandSession(t *testing.T) {
 	}
 	if _, ok := adapters[0].(*commandAdapter); !ok {
 		t.Errorf("Wayland adapter must be *commandAdapter, got %T", adapters[0])
+	}
+}
+
+func TestPlatformAdapters_WaylandWithXWayland(t *testing.T) {
+	// Wayland session with XWayland available (DISPLAY is set).
+	// Adapters should include wl-paste first, then x11Adapter, then xsel.
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	t.Setenv("DISPLAY", ":0")
+
+	adapters := platformAdapters(&stubRunner{})
+	if len(adapters) != 3 {
+		t.Fatalf("expected 3 adapters (wl-paste + x11Adapter + xsel), got %d", len(adapters))
+	}
+	if _, ok := adapters[0].(*commandAdapter); !ok {
+		t.Errorf("first adapter must be *commandAdapter (wl-paste), got %T", adapters[0])
+	}
+	if _, ok := adapters[1].(*x11Adapter); !ok {
+		t.Errorf("second adapter must be *x11Adapter, got %T", adapters[1])
+	}
+	if _, ok := adapters[2].(*commandAdapter); !ok {
+		t.Errorf("third adapter must be *commandAdapter (xsel), got %T", adapters[2])
 	}
 }
 

@@ -110,11 +110,12 @@ func waylandSession() bool {
 	return strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland")
 }
 
-// x11Session reports whether the session is X11 (authoritative XDG type or a
-// non-Wayland DISPLAY fallback).
+// x11Session reports whether an X11 display is reachable. This includes:
+//   - Native X11 sessions (XDG_SESSION_TYPE=x11)
+//   - Wayland sessions with XWayland (DISPLAY is set even on Wayland)
+//
+// XWayland provides a full X server, so the pure-Go X11 reader and xsel
+// remain usable fallbacks on Wayland desktops.
 func x11Session() bool {
-	if strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") {
-		return false
-	}
 	return os.Getenv("DISPLAY") != "" || strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "x11")
 }
