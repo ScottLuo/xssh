@@ -10,6 +10,8 @@ export function GetHosts():Promise<Array<store.Host>>;
 
 export function GetSettings():Promise<Record<string, string>>;
 
+export function GetVersion():Promise<string>;
+
 export function OpenTab(arg1:string,arg2:number,arg3:number):Promise<string>;
 
 export function ReadClipboard():Promise<string>;
