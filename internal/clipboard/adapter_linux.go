@@ -62,11 +62,18 @@ func (a *x11Adapter) Write(ctx context.Context, text string) error {
 	return nil
 }
 
-// platformAdapters detects the active graphical session and orders Wayland
-// before X11. For X11 sessions the pure-Go reader is the first adapter,
-// eliminating the dependency on external CLI tools for the common read path.
+// platformAdapters detects the active graphical session and orders the XDG
+// Desktop Portal before command adapters. The portal works on both X11 and
+// Wayland without external CLI tools. For X11 sessions, the pure-Go reader
+// is the first X11-specific adapter, eliminating the dependency on external
+// CLI tools for the common read path.
 func platformAdapters(runner Runner) []Adapter {
 	var adapters []Adapter
+	// XDG Desktop Portal: zero external tool, works on both X11 and Wayland.
+	// Only included when a session bus is likely present.
+	if portalAvailable() {
+		adapters = append(adapters, &portalAdapter{})
+	}
 	if waylandSession() {
 		adapters = append(adapters, &commandAdapter{
 			runner: runner,
