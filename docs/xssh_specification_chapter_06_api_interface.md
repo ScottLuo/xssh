@@ -164,11 +164,13 @@ The native contract is as follows:
 
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
   PowerShell clipboard tools; Linux supports Wayland (`wl-paste`/`wl-copy`)
-  and X11 adapters. On X11 the read path starts with the **pure-Go X11
+  and X11 adapters. On X11 the adapter chain starts with a **pure-Go X11
   selection reader** (`internal/clipboard`, `BurntSushi/xgb`, no cgo, no
-  external CLI tools — tries the CLIPBOARD selection first, then PRIMARY) and
-  only then falls back to the CLI tools (`xclip`/`xsel`), so paste works in
-  X11/XWayland sessions even without any clipboard tool installed.
+  external CLI tools — tries the CLIPBOARD selection first, then PRIMARY).
+  This adapter handles both reads (via the X11 protocol) and writes (via
+  `xclip -silent`). If no X11 display is reachable, it falls back to `xsel`.
+  This means paste works in X11/XWayland sessions even without any clipboard
+  tool installed.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.
