@@ -22,3 +22,4 @@ coverage.out
 # OS
 .DS_Store
 Thumbs.db
+.design_chat_state.json

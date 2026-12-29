@@ -163,8 +163,10 @@ uses no browser clipboard fallback.
 The native contract is as follows:
 
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
-  PowerShell clipboard tools; Linux supports Wayland (`wl-paste`/`wl-copy`)
-  and X11 (`xclip`/`xsel`) adapters.
+  PowerShell clipboard tools; Linux supports the XDG Desktop Portal
+  (`org.freedesktop.portal.Clipboard`, pure Go over D-Bus, no external CLI
+  tool) as the primary adapter, followed by Wayland (`wl-paste`/`wl-copy`)
+  and X11 (`xclip`/`xsel`) command adapters as fallbacks.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.
