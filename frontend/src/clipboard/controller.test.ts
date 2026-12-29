@@ -5,6 +5,7 @@
 // (spec chapter 05 §5.5.6).
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ClipboardController } from './controller';
+import { ClipboardError } from './gateway';
 import type { ClipboardGateway } from './gateway';
 
 /** A controllable gateway that records writes and lets tests defer them. */
@@ -130,6 +131,43 @@ describe('rejected writes', () => {
         ctl.requestCopy(null, 'y', 'explicit');
         await tick();
         expect(gateway.writes.map(w => w.text)).toContain('y');
+    });
+
+    it('auto-copy no_tool error is suppressed (not reported)', async () => {
+        const handler = vi.fn();
+        ctl.setTerminalErrorHandler(handler);
+        ctl.setActiveSid('active');
+        ctl.requestCopy('active', 'hello', 'automatic');
+        await tick();
+        gateway.writes[0].reject(new ClipboardError('no_tool'));
+        await tick();
+        expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('explicit no_tool error IS reported', async () => {
+        const handler = vi.fn();
+        ctl.setTerminalErrorHandler(handler);
+        ctl.setActiveSid('active');
+        ctl.requestCopy(null, 'hello', 'explicit');
+        await tick();
+        gateway.writes[0].reject(new ClipboardError('no_tool'));
+        await tick();
+        expect(handler).toHaveBeenCalledTimes(1);
+        const [err, sid] = handler.mock.calls[0];
+        expect(err).toBeInstanceOf(ClipboardError);
+        expect((err as ClipboardError).code).toBe('no_tool');
+        expect(sid).toBeNull();
+    });
+
+    it('auto-copy non-no_tool errors ARE reported', async () => {
+        const handler = vi.fn();
+        ctl.setTerminalErrorHandler(handler);
+        ctl.setActiveSid('active');
+        ctl.requestCopy('active', 'hello', 'automatic');
+        await tick();
+        gateway.writes[0].reject(new ClipboardError('timeout'));
+        await tick();
+        expect(handler).toHaveBeenCalledTimes(1);
     });
 });
 
