@@ -164,7 +164,11 @@ The native contract is as follows:
 
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
   PowerShell clipboard tools; Linux supports Wayland (`wl-paste`/`wl-copy`)
-  and X11 (`xclip`/`xsel`) adapters.
+  and X11 adapters. On X11 the read path starts with the **pure-Go X11
+  selection reader** (`internal/clipboard`, `BurntSushi/xgb`, no cgo, no
+  external CLI tools — tries the CLIPBOARD selection first, then PRIMARY) and
+  only then falls back to the CLI tools (`xclip`/`xsel`), so paste works in
+  X11/XWayland sessions even without any clipboard tool installed.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.
@@ -174,10 +178,12 @@ The native contract is as follows:
   If a write outcome is ambiguous, the adapter reports an error rather than
   retrying another writer and potentially duplicating the write.
 - **Linux selection and ownership:** Reads and writes use `CLIPBOARD`, never
-  `PRIMARY`. Wayland adapters are used when Wayland is available, followed by
-  suitable X11 alternatives after definite failure. Timeout cleanup may stop
-  only helper processes started by that operation; it must never kill a process
-  that owns the clipboard selection. Unsafe ownership handling returns an error.
+  `PRIMARY`, for CLI tools; the pure-Go reader may additionally fall back to
+  the PRIMARY selection when CLIPBOARD is empty or unowned. Wayland adapters
+  are used when Wayland is available, followed by suitable X11 alternatives
+  after definite failure. Timeout cleanup may stop only helper processes
+  started by that operation; it must never kill a process that owns the
+  clipboard selection. Unsafe ownership handling returns an error.
 - **Results:** A successful read resolves to a string, including `""` for an
   empty clipboard. A rejection always represents an error and is never confused
   with empty content. Writes resolve only after the native operation completes.
