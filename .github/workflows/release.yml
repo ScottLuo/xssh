@@ -76,11 +76,11 @@ jobs:
 
       - name: Build (Linux)
         if: matrix.platform == 'linux'
-        run: wails build -clean -platform linux/amd64 -tags webkit2_41
+        run: wails build -clean -platform linux/amd64 -tags webkit2_41 -ldflags "-X main.version=${{ needs.compute-version.outputs.tag }}"
 
       - name: Build (Windows)
         if: matrix.platform == 'windows'
-        run: wails build -clean -platform windows/amd64
+        run: wails build -clean -platform windows/amd64 -ldflags "-X main.version=${{ needs.compute-version.outputs.tag }}"
 
       - name: Package (Linux)
         if: matrix.platform == 'linux'
