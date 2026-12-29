@@ -172,21 +172,30 @@ The native contract is as follows:
   present. It works on both X11 and Wayland. If the portal is unavailable,
   the chain falls through to session-specific adapters:
   - **Wayland + XWayland** (`WAYLAND_DISPLAY` set or `XDG_SESSION_TYPE=wayland`,
-    with `DISPLAY` also set): `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
-  - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader → `xsel`.
+    with `DISPLAY` also set): `wl-paste`/`wl-copy` → pure-Go X11 reader/owner →
+    `xsel`.
+  - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader/owner →
+    `xsel`.
   - **Pure Wayland** (`WAYLAND_DISPLAY` set or `XDG_SESSION_TYPE=wayland`,
     no `DISPLAY`): `wl-paste`/`wl-copy` only.
+
+  Each X11 chain entry named "pure-Go X11 reader/owner" is a single adapter
+  that performs both reads and writes without any external CLI tool.
 
   Wayland session detection checks both `XDG_SESSION_TYPE` (the standard
   indicator) and `WAYLAND_DISPLAY` (set by the compositor on all Wayland
   sessions). The latter is more reliable in environments where `XDG_SESSION_TYPE`
   may be absent (systemd services, containers, some display managers).
 
-  The **pure-Go X11 selection reader** (`internal/clipboard`, `BurntSushi/xgb`,
-  no cgo, no external CLI tools — tries CLIPBOARD then PRIMARY) handles both
-  reads (via the X11 protocol) and writes (via `xclip -silent`). Because
-  XWayland is a full X server, this reader works on Wayland desktops with
-  XWayland, so paste functions even when `wl-clipboard` is not installed.
+  The **pure-Go X11 selection reader/owner** (`internal/clipboard`,
+  `BurntSushi/xgb`, no cgo, no external CLI tools) handles both reads and
+  writes through the X11 protocol directly. Reads try CLIPBOARD then PRIMARY;
+  writes claim the CLIPBOARD selection owner (`SetSelectionOwner`) and answer
+  `SelectionRequest` events by converting the text to UTF-8 and replying with a
+  `SelectionNotify` event. Because XWayland is a full X server, this adapter
+  works on Wayland desktops with XWayland, so copy and paste function even
+  when `wl-clipboard` is not installed. No external tool (`xclip`, `xsel`) is
+  required for the X11 path.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.

@@ -26,6 +26,7 @@ function setupHostsMocks() {
     const DeleteHost = vi.fn().mockResolvedValue(undefined);
     const GetSettings = vi.fn().mockResolvedValue({});
     const SetSetting = vi.fn().mockResolvedValue(undefined);
+    const GetVersion = vi.fn().mockResolvedValue('0.0.0-test');
     // Capture the EventsOn callback so tests can fire the `hosts:updated`
     // broadcast and assert the panel re-renders.
     let updateCb: (() => void) | null = null;
@@ -35,7 +36,7 @@ function setupHostsMocks() {
         return unsub;
     });
     vi.doMock('../wailsjs/go/main/App', () => ({
-        GetHosts, SaveHost, DeleteHost, GetSettings, SetSetting,
+        GetHosts, SaveHost, DeleteHost, GetSettings, SetSetting, GetVersion,
     }));
     vi.doMock('../wailsjs/runtime/runtime', () => ({
         EventsOn,

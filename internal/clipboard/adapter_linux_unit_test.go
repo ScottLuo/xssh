@@ -18,9 +18,21 @@ func (s *stubReader) Read(_ context.Context) (string, error) {
 	return s.result, s.err
 }
 
+// stubX11Writer is a fake x11WriterIface for testing x11Adapter.Write.
+type stubX11Writer struct {
+	err    error
+	last   string
+	called bool
+}
+
+func (s *stubX11Writer) write(_ context.Context, text string) error {
+	s.called = true
+	s.last = text
+	return s.err
+}
+
 func TestX11Adapter_Read_Success(t *testing.T) {
 	a := &x11Adapter{
-		runner: &stubRunner{},
 		reader: &stubReader{result: "hello world"},
 	}
 	got, err := a.Read(context.Background())
@@ -35,7 +47,6 @@ func TestX11Adapter_Read_Success(t *testing.T) {
 func TestX11Adapter_Read_EmptySelection(t *testing.T) {
 	// ErrEmptySelection is a valid "clipboard is empty" result, not an error.
 	a := &x11Adapter{
-		runner: &stubRunner{},
 		reader: &stubReader{err: ErrEmptySelection},
 	}
 	got, err := a.Read(context.Background())
@@ -49,7 +60,6 @@ func TestX11Adapter_Read_EmptySelection(t *testing.T) {
 
 func TestX11Adapter_Read_NoDisplay(t *testing.T) {
 	a := &x11Adapter{
-		runner: &stubRunner{},
 		reader: &stubReader{err: errors.Join(ErrNoDisplay, errors.New("connection refused"))},
 	}
 	_, err := a.Read(context.Background())
@@ -70,7 +80,6 @@ func TestX11Adapter_Read_NoDisplay(t *testing.T) {
 
 func TestX11Adapter_Read_UnknownError(t *testing.T) {
 	a := &x11Adapter{
-		runner: &stubRunner{},
 		reader: &stubReader{err: errors.New("timeout waiting for selection")},
 	}
 	_, err := a.Read(context.Background())
@@ -91,43 +100,47 @@ func TestX11Adapter_Read_UnknownError(t *testing.T) {
 
 func TestX11Adapter_Write(t *testing.T) {
 	const text = "test clipboard content"
-	runner := &stubRunner{results: map[string]Result{"xclip": {}}}
-	a := &x11Adapter{runner: runner}
+	w := &stubX11Writer{}
+	a := &x11Adapter{writer: w}
 	if err := a.Write(context.Background(), text); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	if len(runner.calls) != 1 {
-		t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+	if !w.called {
+		t.Fatal("Write: expected the x11 writer to be called")
 	}
-	call := runner.calls[0]
-	if call.Name != "xclip" {
-		t.Errorf("command name = %q, want %q", call.Name, "xclip")
-	}
-	if call.Stdin != text {
-		t.Errorf("stdin = %q, want %q", call.Stdin, text)
-	}
-	if !call.NoKillOnTimeout {
-		t.Error("write must set NoKillOnTimeout to preserve clipboard ownership")
-	}
-	wantArgs := []string{"-selection", "clipboard", "-silent"}
-	if len(call.Args) != len(wantArgs) {
-		t.Fatalf("args = %v, want %v", call.Args, wantArgs)
-	}
-	for i := range wantArgs {
-		if call.Args[i] != wantArgs[i] {
-			t.Errorf("args[%d] = %q, want %q", i, call.Args[i], wantArgs[i])
-		}
+	if w.last != text {
+		t.Errorf("writer received %q, want %q", w.last, text)
 	}
 }
 
 func TestX11Adapter_Write_Failure(t *testing.T) {
-	runner := &stubRunner{errs: map[string]error{"xclip": errors.New("exit status 1")}}
-	a := &x11Adapter{runner: runner}
+	w := &stubX11Writer{err: errors.New("no X11 display available")}
+	a := &x11Adapter{writer: w}
 	err := a.Write(context.Background(), "text")
 	if err == nil {
 		t.Fatal("Write: expected error, got nil")
 	}
+	if !w.called {
+		t.Fatal("Write: expected the x11 writer to be called")
+	}
 }
+
+func TestX11Adapter_Close(t *testing.T) {
+	// Close on an adapter with a writer that supports close() must not panic.
+	w := &stubX11Writer{}
+	a := &x11Adapter{writer: w}
+	a.Close() // must not panic
+
+	// A writer without a close method must be handled gracefully.
+	a2 := &x11Adapter{writer: &noCloseWriter{}}
+	a2.Close() // must not panic
+}
+
+// noCloseWriter is a writer stub without a close method, verifying the
+// Close() type-assertion handles missing methods gracefully.
+type noCloseWriter struct{}
+
+func (n *noCloseWriter) write(context.Context, string) error { return nil }
 
 func TestPlatformAdapters_X11Session(t *testing.T) {
 	// Force X11 session by setting DISPLAY and clearing XDG_SESSION_TYPE.

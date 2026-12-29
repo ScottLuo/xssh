@@ -11,10 +11,11 @@ import (
 )
 
 // x11Adapter implements the Adapter interface using the pure-Go X11 selection
-// reader for Read (no external CLI tool needed) and the xclip command for
-// Write. It is ordered before the xsel fallback in the X11 adapter chain.
+// reader for Read and the pure-Go X11 selection owner (x11Writer) for Write.
+// Both operate over the X protocol directly and require no external CLI tool.
+// It is ordered before the xsel fallback in the X11 adapter chain.
 type x11Adapter struct {
-	runner Runner
+	writer x11WriterIface
 	reader x11Reader
 }
 
@@ -22,6 +23,12 @@ type x11Adapter struct {
 // to inject a stub.
 type x11Reader interface {
 	Read(ctx context.Context) (string, error)
+}
+
+// x11WriterIface is the write-only interface used by x11Adapter, allowing tests
+// to inject a stub that stands in for the pure-Go X11 selection owner.
+type x11WriterIface interface {
+	write(ctx context.Context, text string) error
 }
 
 func (a *x11Adapter) Read(ctx context.Context) (string, error) {
@@ -48,18 +55,20 @@ func (a *x11Adapter) Read(ctx context.Context) (string, error) {
 }
 
 func (a *x11Adapter) Write(ctx context.Context, text string) error {
-	result, err := a.runner.Run(ctx, Command{
-		Name:            "xclip",
-		Args:            []string{"-selection", "clipboard", "-silent"},
-		Stdin:           text,
-		NoKillOnTimeout: true,
-		// -silent explicitly requests detached ownership.
-	})
-	if err != nil {
-		return commandError(ctx, result, err)
+	// The pure-Go selection owner claims CLIPBOARD ownership on a live window
+	// and serves the stored text to requesting applications, matching the
+	// detached-ownership semantic that `xclip -silent` / `xsel` provide. No
+	// external CLI tool is required.
+	return a.writer.write(ctx, text)
+}
+
+// Close releases the pure-Go X11 selection owner's display connection (and
+// therefore the CLIPBOARD ownership) when the service shuts down. Writers that
+// do not hold a persistent resource (e.g. test stubs) are left untouched.
+func (a *x11Adapter) Close() {
+	if c, ok := a.writer.(interface{ close() }); ok {
+		c.close()
 	}
-	log.Printf("clipboard: x11Adapter: wrote %d bytes via xclip", len(text))
-	return nil
 }
 
 // platformAdapters detects the active graphical session and orders the XDG
@@ -91,7 +100,7 @@ func platformAdapters(runner Runner) []Adapter {
 	if x11Session() {
 		adapters = append(adapters,
 			&x11Adapter{
-				runner: runner,
+				writer: newX11Writer(),
 				reader: NewReader(),
 			},
 			&commandAdapter{
