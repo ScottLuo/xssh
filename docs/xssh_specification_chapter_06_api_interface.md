@@ -163,10 +163,24 @@ uses no browser clipboard fallback.
 The native contract is as follows:
 
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
-  PowerShell clipboard tools; Linux supports the XDG Desktop Portal
-  (`org.freedesktop.portal.Clipboard`, pure Go over D-Bus, no external CLI
-  tool) as the primary adapter, followed by Wayland (`wl-paste`/`wl-copy`)
-  and X11 (`xclip`/`xsel`) command adapters as fallbacks.
+  PowerShell clipboard tools; Linux detects the session and builds an ordered
+  adapter chain:
+
+  The **XDG Desktop Portal** (`org.freedesktop.portal.Clipboard`, pure Go over
+  D-Bus, no external CLI tool) is the primary adapter when a session bus is
+  present. It works on both X11 and Wayland. If the portal is unavailable,
+  the chain falls through to session-specific adapters:
+  - **Wayland + XWayland** (`XDG_SESSION_TYPE=wayland` + `DISPLAY` set):
+    `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
+  - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader → `xsel`.
+  - **Pure Wayland** (`XDG_SESSION_TYPE=wayland`, no `DISPLAY`):
+    `wl-paste`/`wl-copy` only.
+
+  The **pure-Go X11 selection reader** (`internal/clipboard`, `BurntSushi/xgb`,
+  no cgo, no external CLI tools — tries CLIPBOARD then PRIMARY) handles both
+  reads (via the X11 protocol) and writes (via `xclip -silent`). Because
+  XWayland is a full X server, this reader works on Wayland desktops with
+  XWayland, so paste functions even when `wl-clipboard` is not installed.
 - **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
   string and reaches native tools through stdin/stdout. Clipboard text is never
   placed in command-line arguments and is not base64-encoded.
@@ -176,10 +190,12 @@ The native contract is as follows:
   If a write outcome is ambiguous, the adapter reports an error rather than
   retrying another writer and potentially duplicating the write.
 - **Linux selection and ownership:** Reads and writes use `CLIPBOARD`, never
-  `PRIMARY`. Wayland adapters are used when Wayland is available, followed by
-  suitable X11 alternatives after definite failure. Timeout cleanup may stop
-  only helper processes started by that operation; it must never kill a process
-  that owns the clipboard selection. Unsafe ownership handling returns an error.
+  `PRIMARY`, for CLI tools; the pure-Go reader may additionally fall back to
+  the PRIMARY selection when CLIPBOARD is empty or unowned. Wayland adapters
+  are used when Wayland is available, followed by suitable X11 alternatives
+  after definite failure. Timeout cleanup may stop only helper processes
+  started by that operation; it must never kill a process that owns the
+  clipboard selection. Unsafe ownership handling returns an error.
 - **Results:** A successful read resolves to a string, including `""` for an
   empty clipboard. A rejection always represents an error and is never confused
   with empty content. Writes resolve only after the native operation completes.

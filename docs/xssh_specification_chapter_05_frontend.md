@@ -244,8 +244,15 @@ late completions cannot update the UI or start another operation.
 Each Paste request creates a per-terminal operation token and calls
 `ClipboardGateway.ReadClipboard`, which invokes the generated `ReadClipboard`
 binding. The native read has a timeout and ordered fallback after a definite
-execution failure. A result is applied only if its token is still current; close,
-hide, or supersession makes the result stale and suppresses it.
+execution failure. On Linux the adapter chain is built from the detected
+session: **Wayland+XWayland** (both `XDG_SESSION_TYPE=wayland` and `DISPLAY`
+set) uses `wl-paste`/`wl-copy` first, then the **pure-Go X11 selection reader**
+(`BurntSushi/xgb`, no cgo — tries CLIPBOARD then PRIMARY, writes via `xclip`),
+then `xsel`. **Native X11** uses the pure-Go reader first, then `xsel`.
+**Pure Wayland** (no `DISPLAY`) uses `wl-paste`/`wl-copy` only.
+First successful result wins. A result is
+applied only if its token is still current; close, hide, or supersession makes
+the result stale and suppresses it.
 
 An empty string returned successfully is different from an error. A current
 successful read produces exactly one `term.paste(text)` call. A failed or stale
