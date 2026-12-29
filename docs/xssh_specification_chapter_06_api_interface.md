@@ -8,7 +8,7 @@ The Wails binding layer is the single communication channel between the Go backe
 
 1. **JS → Go** uses Wails-bound methods (synchronous calls with return values).
 2. **Go → JS** uses Wails events (asynchronous, high-frequency output).
-3. **All byte payloads are base64-encoded** to ensure binary safety over the JSON-based Wails bridge.
+3. **All SSH byte payloads are base64-encoded** to ensure binary safety over the JSON-based Wails bridge. Clipboard text remains a Unicode string and is not base64-encoded.
 4. **Method names are PascalCase** (Wails convention for exported Go methods).
 5. **Event names are lower-kebab-case** with a domain prefix.
 
@@ -20,13 +20,14 @@ The Wails binding layer is the single communication channel between the Go backe
 package main
 
 type App struct {
-    ctx      context.Context
-    store    *store.EncryptedDB
-    hosts    *store.HostRepo
-    settings *store.SettingsRepo
-    mgr      *sshmgr.Manager
-    dbPath   string
-    salt     []byte
+    ctx       context.Context
+    store     *store.EncryptedDB
+    hosts     *store.HostRepo
+    settings  *store.SettingsRepo
+    mgr       *sshmgr.Manager
+    clipboard *clipboard.Service
+    dbPath    string
+    salt      []byte
 }
 ```
 
@@ -49,7 +50,8 @@ All methods below are on `*App` and are auto-bound by Wails.
 | `SetupDB` | `func (a *App) SetupDB(passphrase string) error` | `SetupDB(passphrase: string): Promise<void>` | First-run: set passphrase + create DB |
 | `GetSettings` | `func (a *App) GetSettings() (map[string]string, error)` | `GetSettings(): Promise<Record<string,string>>` | Get all app settings |
 | `SetSetting` | `func (a *App) SetSetting(key, value string) error` | `SetSetting(key: string, value: string): Promise<void>` | Set a single app setting |
-| `ReadClipboard` | `func (a *App) ReadClipboard() (string, error)` | `ReadClipboard(): Promise<string>` | Read system clipboard text (native tools) |
+| `ReadClipboard` | `func (a *App) ReadClipboard() (string, error)` | `ReadClipboard(): Promise<string>` | Read clipboard text through `internal/clipboard` |
+| `WriteClipboard` | `func (a *App) WriteClipboard(text string) error` | `WriteClipboard(text: string): Promise<void>` | Write clipboard text through `internal/clipboard` |
 
 ### 6.2.3 Method Details
 
@@ -136,41 +138,58 @@ func (a *App) CloseTab(sid string) error {
 
 **Idempotent**: Calling `CloseTab` on an already-closed session returns `nil`.
 
-#### `ReadClipboard`
+#### Clipboard methods delegate to native adapters
+
+The documented Go signatures are:
 
 ```go
-func (a *App) ReadClipboard() (string, error) {
-    switch runtime.GOOS {
-    case "darwin":
-        return runClipboardCmd(exec.Command("pbpaste"))
-    case "windows":
-        return runClipboardCmd(exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard"))
-    default: // linux
-        return a.readClipboardLinux()
-    }
-}
-
-// readClipboardLinux:
-//   1. If DISPLAY is set → pure-Go X11 selection reader (internal/clipboard,
-//      BurntSushi/xgb, no cgo, no external tools). Tries CLIPBOARD first,
-//      then PRIMARY selection. Bounded by a 3s timeout context.
-//   2. Otherwise (or on reader failure) → CLI tools fallback:
-//      wl-paste → xclip → xsel (first found wins).
+func (a *App) ReadClipboard() (string, error)
+func (a *App) WriteClipboard(text string) error
 ```
 
-**Purpose**: Provides a reliable native clipboard read as a fallback when the
-Web Clipboard API (`navigator.clipboard.readText`) rejects or returns empty in
-the Wails webview. The frontend calls this only after Layer 1 (Web API) fails.
-On Linux/X11, the primary path is a **pure-Go X11 selection reader** that
-speaks the X selection protocol directly (no cgo, no external CLI tools).
+The corresponding generated TypeScript functions are:
 
-**Error cases**:
-- Headless/no clipboard source (X11 reader unusable AND no CLI tool on PATH) →
-  `"no clipboard source available (X11 reader unusable, tried wl-paste, xclip, xsel)"`
-- Tool execution error → `"read clipboard: <detail>"`
-- X11 reader internal errors (`ErrNoDisplay`, `ErrEmptySelection`, timeout) →
-  logged and handled by the CLI-tool fallback; never propagated to the caller
-  unless all sources fail.
+```typescript
+export function ReadClipboard(): Promise<string>;
+export function WriteClipboard(text: string): Promise<void>;
+```
+
+Both App methods are **thin Wails bindings** over the clipboard service stored
+in `App.clipboard`. Neither method constructs platform commands, selects an
+adapter, or implements fallback logic; those responsibilities remain inside
+`internal/clipboard`. The frontend imports both generated functions directly and
+uses no browser clipboard fallback.
+
+The native contract is as follows:
+
+- **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
+  PowerShell clipboard tools; Linux supports Wayland (`wl-paste`/`wl-copy`)
+  and X11 adapters. On X11 the read path starts with the **pure-Go X11
+  selection reader** (`internal/clipboard`, `BurntSushi/xgb`, no cgo, no
+  external CLI tools — tries the CLIPBOARD selection first, then PRIMARY) and
+  only then falls back to the CLI tools (`xclip`/`xsel`), so paste works in
+  X11/XWayland sessions even without any clipboard tool installed.
+- **Text transport:** Unicode text crosses Wails as a Go string or TypeScript
+  string and reaches native tools through stdin/stdout. Clipboard text is never
+  placed in command-line arguments and is not base64-encoded.
+- **Execution:** Every read or write has its own context and timeout. Adapters
+  try suitable alternatives in a documented order only after a definite
+  execution failure; merely finding a tool on `PATH` does not select the result.
+  If a write outcome is ambiguous, the adapter reports an error rather than
+  retrying another writer and potentially duplicating the write.
+- **Linux selection and ownership:** Reads and writes use `CLIPBOARD`, never
+  `PRIMARY`, for CLI tools; the pure-Go reader may additionally fall back to
+  the PRIMARY selection when CLIPBOARD is empty or unowned. Wayland adapters
+  are used when Wayland is available, followed by suitable X11 alternatives
+  after definite failure. Timeout cleanup may stop only helper processes
+  started by that operation; it must never kill a process that owns the
+  clipboard selection. Unsafe ownership handling returns an error.
+- **Results:** A successful read resolves to a string, including `""` for an
+  empty clipboard. A rejection always represents an error and is never confused
+  with empty content. Writes resolve only after the native operation completes.
+
+The error codes and visibility rules are defined in section 6.5. Clipboard
+failures never block SSH input/output or crash the application.
 
 #### `UnlockDB`
 
@@ -240,6 +259,7 @@ export function SetupDB(arg1: string): Promise<void>;
 export function GetSettings(): Promise<Record<string, string>>;
 export function SetSetting(arg1: string, arg2: string): Promise<void>;
 export function ReadClipboard(): Promise<string>;
+export function WriteClipboard(text: string): Promise<void>;
 ```
 
 The `Host` type is defined in `frontend/wailsjs/go/models.ts`:
@@ -299,6 +319,27 @@ Examples:
 - `ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain`
 - `pty: request failed: ssh: channel request rejected`
 
+### Clipboard failures use stable codes and visible errors
+
+Clipboard failures use a stable code after the `clipboard:` component prefix:
+`clipboard: <code>: <detail>`. The frontend displays the resulting error in the
+relevant terminal, tab, or status notification, and every failure is reported
+to the user.
+
+| Code | Meaning |
+|------|---------|
+| `no_tool` (no tool) | No suitable native clipboard tool is available |
+| `permission_denied` (permission denied) | The operating system or helper denies clipboard access |
+| `timeout` | The operation exceeds its context deadline |
+| `unavailable` | The clipboard session or selection is unavailable, or ownership cannot be handled safely |
+| `closed` | The terminal, application, or adapter closes while the operation is pending |
+| `unknown` | The native failure cannot be classified with a more specific code |
+
+A successful read resolves to `""` when the clipboard is empty; this is not an
+error and does not trigger a fallback. A rejection always represents an error.
+Failed or stale reads never call `term.paste`. Clipboard failures are visible to
+the user and never interrupt SSH I/O or crash the application.
+
 ## 6.6 Concurrency & Thread Safety
 
 | Concern | Handling |
@@ -307,6 +348,11 @@ Examples:
 | `Resize` called concurrently with `Write` | `WindowChange` is a separate SSH channel request; safe to call concurrently |
 | `CloseTab` called while `Write` is in-flight | `CloseTab` closes the session; in-flight `Write` returns an error (session closed) — frontend ignores this as expected |
 | `OpenTab` called while a previous tab to same host is still open | Independent sessions; the shared `*ssh.Client` is used concurrently by multiple sessions (safe per `golang.org/x/crypto/ssh`) |
+| Copy requests from multiple tabs | One application-wide `ClipboardController` serializes requests in FIFO order; automatic copies are active-tab only and use latest-request-wins arbitration for pending requests |
+| Explicit Copy versus automatic Copy | Explicit Copy cancels pending automatic copies and remains queued behind any already-running native write, so its value is written last |
+| Tab closure, switching, or disposal | Invalidate pending frontend operations and suppress late completions; an already-running native operation cannot be cancelled |
+| Paste reads | Use a per-terminal operation token and timeout; close, hide, or supersession makes a result stale, and stale or failed reads never call `term.paste` |
+| Native clipboard adapters | Each operation has its own context and timeout; ordered fallback occurs only after definite execution failure, and ambiguous writes return an error |
 
 ## 6.7 Wails Configuration
 
@@ -353,3 +399,5 @@ CloseTab(sid);   // Close the Go session
 `EventsOff(...eventNames)` is also available for bulk removal of all listeners on one or more event names.
 
 > **Note**: `EventsOn` returns a per-listener unsubscribe closure. Failing to call it during teardown causes the handler to accumulate and slow down output delivery.
+>
+> **Regeneration note**: `frontend/wailsjs/**` is auto-regenerated by `wails build`. The `EventsOn` unsubscribe-closure contract above must survive every regeneration; the stock Wails runtime of some v2 versions returns `window.runtime.EventsOnMultiple(...)` (possibly `undefined`). If a regenerated binding does not return a closure, add a thin adapter in a non-regenerated file (e.g. `src/runtime.ts`) that wraps `EventsOn` to return a closure, and update `hosts.ts`, `xterm.ts`, and `tabs.ts` to import from the adapter — one source of truth only. The variant-agnostic unit tests in `frontend/wailsjs/wailsjs.test.ts` (which install a `window.runtime` mock harness) enforce this contract and must stay green across regenerations.

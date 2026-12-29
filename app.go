@@ -3,25 +3,18 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/scottluo/xssh/internal/clipboard"
 	"github.com/scottluo/xssh/internal/sshmgr"
 	"github.com/scottluo/xssh/internal/store"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
-
-// clipboardReadTimeout bounds the pure-Go X11 clipboard read so a wedged
-// X server can never stall the paste operation longer than this.
-const clipboardReadTimeout = 3 * time.Second
 
 // emitEvent is the function used to emit Wails events. It can be overridden
 // in tests to capture events without a live Wails runtime context.
@@ -33,13 +26,14 @@ var windowShow = wailsRuntime.WindowShow
 
 // App is the Wails application struct that exposes binding methods to the frontend.
 type App struct {
-	ctx      context.Context
-	db       *store.EncryptedDB
-	hosts    *store.HostRepo
-	settings *store.SettingsRepo
-	mgr      *sshmgr.Manager
-	dbPath   string
-	salt     []byte
+	ctx       context.Context
+	db        *store.EncryptedDB
+	hosts     *store.HostRepo
+	settings  *store.SettingsRepo
+	mgr       *sshmgr.Manager
+	clipboard *clipboard.Service
+	dbPath    string
+	salt      []byte
 }
 
 // NewApp creates a new App instance with the data directory resolved and
@@ -47,8 +41,9 @@ type App struct {
 func NewApp() *App {
 	dataDir := resolveDataDir()
 	app := &App{
-		dbPath: filepath.Join(dataDir, "xssh.db"),
-		mgr:    sshmgr.NewManager(),
+		dbPath:    filepath.Join(dataDir, "xssh.db"),
+		mgr:       sshmgr.NewManager(),
+		clipboard: clipboard.NewService(),
 	}
 	// Try to read existing salt; if none, the app is in "setup needed" state.
 	if salt, err := store.ReadSalt(dataDir); err == nil {
@@ -106,6 +101,9 @@ func (a *App) startup(ctx context.Context) {
 // shutdown is called when the app is closing (Wails lifecycle hook).
 func (a *App) shutdown(ctx context.Context) {
 	log.Printf("xssh: shutting down")
+	if a.clipboard != nil {
+		a.clipboard.Close()
+	}
 	a.mgr.CloseAll(ctx)
 	if a.db != nil {
 		if err := a.db.Close(); err != nil {
@@ -210,72 +208,20 @@ func (a *App) CloseTab(sid string) error {
 	return a.mgr.CloseTab(a.ctx, sid)
 }
 
-// ReadClipboard returns the current system clipboard text. This is used as a
-// fallback when the Web Clipboard API is unavailable or rejects in the Wails
-// webview.
-//
-// Platform strategy:
-//   - macOS:   pbpaste
-//   - Windows: powershell -Command Get-Clipboard
-//   - Linux X11/XWayland: pure-Go X11 selection reader first (no external
-//     tools needed, see internal/clipboard); CLI tools (wl-paste, xclip, xsel)
-//     only as fallback for Wayland-only sessions or reader failures.
+// ReadClipboard delegates to the native clipboard service.
 func (a *App) ReadClipboard() (string, error) {
-	switch runtime.GOOS {
-	case "darwin":
-		return runClipboardCmd(exec.Command("pbpaste"))
-	case "windows":
-		return runClipboardCmd(exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard"))
-	default: // linux
-		return a.readClipboardLinux()
+	if a.clipboard == nil {
+		return "", clipboard.ErrClosed
 	}
+	return a.clipboard.Read(a.ctx)
 }
 
-// readClipboardLinux implements the Linux clipboard read strategy:
-// pure-Go X11 reader first (when a display is available), CLI tools as fallback.
-func (a *App) readClipboardLinux() (string, error) {
-	if os.Getenv("DISPLAY") != "" {
-		ctx, cancel := context.WithTimeout(a.ctx, clipboardReadTimeout)
-		text, err := clipboard.NewReader().Read(ctx)
-		cancel()
-		if err == nil {
-			log.Printf("xssh: clipboard: pure-Go X11 reader succeeded")
-			return text, nil
-		}
-		if !errors.Is(err, clipboard.ErrNoDisplay) && !errors.Is(err, clipboard.ErrEmptySelection) {
-			// Unexpected failure; log but still try CLI fallback.
-			log.Printf("xssh: clipboard: X11 reader failed: %v; falling back to CLI tools", err)
-		}
-	} else {
-		log.Printf("xssh: clipboard: DISPLAY not set; using CLI tools only")
+// WriteClipboard delegates a Unicode string to the native clipboard service.
+func (a *App) WriteClipboard(text string) error {
+	if a.clipboard == nil {
+		return clipboard.ErrClosed
 	}
-
-	// Fallback: native CLI tools (Wayland wl-paste, X11 xclip/xsel).
-	switch {
-	case toolExists("wl-paste"):
-		return runClipboardCmd(exec.Command("wl-paste"))
-	case toolExists("xclip"):
-		return runClipboardCmd(exec.Command("xclip", "-selection", "clipboard", "-o"))
-	case toolExists("xsel"):
-		return runClipboardCmd(exec.Command("xsel", "--clipboard", "--output"))
-	default:
-		return "", fmt.Errorf("no clipboard source available (X11 reader unusable, tried wl-paste, xclip, xsel)")
-	}
-}
-
-// runClipboardCmd executes the given command and returns its stdout output.
-func runClipboardCmd(cmd *exec.Cmd) (string, error) {
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("read clipboard: %w", err)
-	}
-	return string(out), nil
-}
-
-// toolExists checks whether the given executable is available on the PATH.
-func toolExists(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
+	return a.clipboard.Write(a.ctx, text)
 }
 
 // UnlockDB unlocks the encrypted database with the given passphrase.

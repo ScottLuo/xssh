@@ -17,6 +17,8 @@ import { vi } from 'vitest';
 class Terminal {
     cols = 80;
     rows = 24;
+    /** Mutable xterm.js options (mirrors the real Terminal.options). */
+    options: { fontSize: number; scrollback: number; rightClickSelectsWord: boolean };
     written: string[] = [];
     focused = false;
     disposed = false;
@@ -32,6 +34,8 @@ class Terminal {
     element: HTMLElement | undefined;
 
     constructor(_opts?: unknown) {
+        // Mirror the real Terminal.options defaults used by createTerminal.
+        this.options = { fontSize: 14, scrollback: 1000, rightClickSelectsWord: false };
         // xterm.js exposes `element` only after `open()`.
         this.element = document.createElement('div');
         this.element.className = 'xterm';

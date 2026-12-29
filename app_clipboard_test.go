@@ -1,89 +1,168 @@
+//go:build integration
+
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+
+	"github.com/scottluo/xssh/internal/clipboard"
 )
 
-// TestToolExists verifies toolExists returns true for known binaries
-// and false for a non-existent one.
-func TestToolExists(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected bool
-	}{
-		{"existing binary", "sh", true},
-		{"non-existent binary", "nonexistent-binary-xyz-12345", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := toolExists(tt.input); got != tt.expected {
-				t.Errorf("toolExists(%q) = %v, want %v", tt.input, got, tt.expected)
-			}
-		})
+// writeFakeTool installs a small executable script in dir that shadows a real
+// clipboard tool. The body uses absolute paths only, so it works even when
+// the test replaces PATH with dir alone.
+func writeFakeTool(t *testing.T, dir, name, body string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	script := "#!/bin/sh\n" + body + "\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tool %s: %v", name, err)
 	}
 }
 
-// TestApp_ReadClipboard_NoTool verifies ReadClipboard returns an error when no
-// clipboard tool is available (Linux with empty PATH and no DISPLAY, so the
-// pure-Go X11 reader path is skipped).
-func TestApp_ReadClipboard_NoTool(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skipf("platform-specific test, skipping on %s", runtime.GOOS)
-	}
-
+// newClipboardApp returns an App whose clipboard service uses the default
+// platform adapters, so the App wiring itself is exercised.
+func newClipboardApp(t *testing.T) *App {
+	t.Helper()
 	a := newTestApp(t)
-
-	// Set PATH to a directory that contains no clipboard tools.
-	emptyDir := t.TempDir()
-	t.Setenv("PATH", emptyDir)
-
-	// Clear DISPLAY so the pure-Go X11 reader is not attempted; this keeps
-	// the test hermetic on machines that have a live X server.
-	t.Setenv("DISPLAY", "")
-
-	_, err := a.ReadClipboard()
-	if err == nil {
-		t.Fatal("expected error when no clipboard tool found, got nil")
+	if a.clipboard == nil {
+		t.Fatal("App.clipboard service is not injected")
 	}
+	return a
 }
 
-// TestApp_ReadClipboard_LinuxXclip verifies ReadClipboard invokes a clipboard
-// tool and returns its output (Linux). A fake xclip script is placed in a
-// controlled PATH so the test is self-contained.
-func TestApp_ReadClipboard_LinuxXclip(t *testing.T) {
+func TestApp_ReadClipboard_ReturnsValue(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("Linux-only test, skipping on %s", runtime.GOOS)
 	}
-
-	a := newTestApp(t)
-
-	// Create a fake xclip tool in an isolated directory.
-	toolDir := t.TempDir()
-	script := "#!/bin/sh\necho 'clipboard-test-value'"
-	xclipPath := filepath.Join(toolDir, "xclip")
-	if err := os.WriteFile(xclipPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake xclip: %v", err)
-	}
-
-	// Set PATH to ONLY the toolDir so that:
-	//   - toolExists("wl-paste") → false (not in toolDir)
-	//   - toolExists("xclip")   → true  (our fake is in toolDir)
-	// Also clear DISPLAY so the pure-Go X11 reader is not attempted,
-	// keeping this test hermetic on machines with a live X server.
-	t.Setenv("PATH", toolDir)
+	// Force an X11 session with a fake xsel so no host tools are required.
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("DISPLAY", "")
+	toolDir := t.TempDir()
+	writeFakeTool(t, toolDir, "xclip", "exit 1")
+	writeFakeTool(t, toolDir, "xsel", "printf 'host clipboard value'")
+	t.Setenv("PATH", toolDir)
 
-	text, err := a.ReadClipboard()
+	a := newClipboardApp(t)
+	got, err := a.ReadClipboard()
 	if err != nil {
 		t.Fatalf("ReadClipboard: %v", err)
 	}
-	// The fake xclip script uses echo which adds a trailing newline.
-	if text != "clipboard-test-value\n" && text != "clipboard-test-value" {
-		t.Errorf("expected 'clipboard-test-value', got %q", text)
+	if got != "host clipboard value" {
+		t.Errorf("ReadClipboard = %q, want %q", got, "host clipboard value")
+	}
+}
+
+func TestApp_ReadClipboard_NoTool(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("Linux-only test, skipping on %s", runtime.GOOS)
+	}
+	// Force an X11 session with no tools on PATH: no_tool is expected.
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("DISPLAY", "")
+	t.Setenv("PATH", t.TempDir())
+
+	a := newClipboardApp(t)
+	_, err := a.ReadClipboard()
+	if !errors.Is(err, clipboard.ErrNoTool) {
+		t.Errorf("expected no_tool, got %v", err)
+	}
+	if err != nil && !strings.HasPrefix(err.Error(), "clipboard: no_tool:") {
+		t.Errorf("error %q must follow the clipboard: <code>: <detail> contract", err)
+	}
+}
+
+func TestApp_Clipboard_AfterClose(t *testing.T) {
+	a := newClipboardApp(t)
+	a.clipboard.Close()
+	if _, err := a.ReadClipboard(); !errors.Is(err, clipboard.ErrClosed) {
+		t.Errorf("ReadClipboard after Close: expected closed error, got %v", err)
+	}
+	if err := a.WriteClipboard("hello"); !errors.Is(err, clipboard.ErrClosed) {
+		t.Errorf("WriteClipboard after Close: expected closed error, got %v", err)
+	}
+}
+
+func TestApp_Clipboard_CancelledContext(t *testing.T) {
+	a := newClipboardApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.ctx = ctx
+
+	if _, err := a.ReadClipboard(); !errors.Is(err, clipboard.ErrClosed) {
+		t.Errorf("ReadClipboard with cancelled ctx: expected closed error, got %v", err)
+	}
+	if err := a.WriteClipboard("x"); !errors.Is(err, clipboard.ErrClosed) {
+		t.Errorf("WriteClipboard with cancelled ctx: expected closed error, got %v", err)
+	}
+}
+
+// TestApp_WriteClipboard_LinuxFake verifies WriteClipboard delivers Unicode
+// text to the writer tool through stdin, never through CLI arguments.
+func TestApp_WriteClipboard_LinuxFake(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("Linux-only test, skipping on %s", runtime.GOOS)
+	}
+	// Force an X11-only session so the first writer is the fake xclip.
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("DISPLAY", "")
+
+	toolDir := t.TempDir()
+	outFile := filepath.Join(toolDir, "stdin.txt")
+	// xclip writes stdin to a marker file so the test can verify content.
+	// Only absolute paths are used: PATH is replaced with toolDir below.
+	writeFakeTool(t, toolDir, "xclip", "/bin/cat > "+outFile)
+	t.Setenv("PATH", toolDir)
+
+	a := newClipboardApp(t)
+
+	const text = "héllo 世界 🎉"
+	if err := a.WriteClipboard(text); err != nil {
+		t.Fatalf("WriteClipboard: %v", err)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read captured stdin: %v", err)
+	}
+	if string(got) != text {
+		t.Errorf("stdin content = %q, want %q", string(got), text)
+	}
+}
+
+// TestApp_ReadClipboard_LinuxFallback verifies ordered read fallback on Linux:
+// when the first reader fails definitively (missing tool), the second is tried.
+func TestApp_ReadClipboard_LinuxFallback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("Linux-only test, skipping on %s", runtime.GOOS)
+	}
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("DISPLAY", "")
+
+	toolDir := t.TempDir()
+	// Only xsel exists; xclip is missing, so the xclip reader must fail and
+	// the service must fall back to xsel.
+	writeFakeTool(t, toolDir, "xsel", "/bin/cat "+filepath.Join(toolDir, "value.txt"))
+	if err := os.WriteFile(filepath.Join(toolDir, "value.txt"), []byte("xsel value"), 0o644); err != nil {
+		t.Fatalf("seed value file: %v", err)
+	}
+	t.Setenv("PATH", toolDir)
+
+	a := newClipboardApp(t)
+	got, err := a.ReadClipboard()
+	if err != nil {
+		t.Fatalf("ReadClipboard with fallback: %v", err)
+	}
+	if got != "xsel value" {
+		t.Errorf("ReadClipboard = %q, want %q", got, "xsel value")
 	}
 }
