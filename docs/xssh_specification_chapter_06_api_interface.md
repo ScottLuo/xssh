@@ -170,11 +170,16 @@ The native contract is as follows:
   D-Bus, no external CLI tool) is the primary adapter when a session bus is
   present. It works on both X11 and Wayland. If the portal is unavailable,
   the chain falls through to session-specific adapters:
-  - **Wayland + XWayland** (`XDG_SESSION_TYPE=wayland` + `DISPLAY` set):
-    `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
+  - **Wayland + XWayland** (`WAYLAND_DISPLAY` set or `XDG_SESSION_TYPE=wayland`,
+    with `DISPLAY` also set): `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
   - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader → `xsel`.
-  - **Pure Wayland** (`XDG_SESSION_TYPE=wayland`, no `DISPLAY`):
-    `wl-paste`/`wl-copy` only.
+  - **Pure Wayland** (`WAYLAND_DISPLAY` set or `XDG_SESSION_TYPE=wayland`,
+    no `DISPLAY`): `wl-paste`/`wl-copy` only.
+
+  Wayland session detection checks both `XDG_SESSION_TYPE` (the standard
+  indicator) and `WAYLAND_DISPLAY` (set by the compositor on all Wayland
+  sessions). The latter is more reliable in environments where `XDG_SESSION_TYPE`
+  may be absent (systemd services, containers, some display managers).
 
   The **pure-Go X11 selection reader** (`internal/clipboard`, `BurntSushi/xgb`,
   no cgo, no external CLI tools — tries CLIPBOARD then PRIMARY) handles both
@@ -351,6 +356,12 @@ A successful read resolves to `""` when the clipboard is empty; this is not an
 error and does not trigger a fallback. A rejection always represents an error.
 Failed or stale reads never call `term.paste`. Clipboard failures are visible to
 the user and never interrupt SSH I/O or crash the application.
+
+**Automatic vs. explicit error visibility:** Automatic copies (triggered by
+text selection) suppress `no_tool` errors to avoid noisy notifications in
+headless or environments without a detected clipboard backend. Explicit copies
+(via context menu or keyboard shortcut) still surface `no_tool` errors so the
+user knows their deliberate request couldn't complete.
 
 ## 6.6 Concurrency & Thread Safety
 

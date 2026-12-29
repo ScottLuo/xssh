@@ -111,10 +111,19 @@ func platformAdapters(runner Runner) []Adapter {
 	return adapters
 }
 
-// waylandSession reports whether the XDG session type is Wayland, which is
-// authoritative and takes precedence over inherited DISPLAY variables.
+// waylandSession reports whether the session is Wayland. This checks both
+// XDG_SESSION_TYPE (the standard indicator) and WAYLAND_DISPLAY (set by the
+// compositor on all Wayland sessions, even when XDG_SESSION_TYPE is absent
+// or non-standard). WAYLAND_DISPLAY is the more reliable signal: it is set
+// by the compositor (mutter, kwin, sway, etc.) in the environment of all
+// GUI processes on a Wayland session, whereas XDG_SESSION_TYPE may be
+// missing when the app is launched from a systemd service, a container,
+// or a display manager that does not propagate it.
 func waylandSession() bool {
-	return strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland")
+	if strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") {
+		return true
+	}
+	return os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
 // x11Session reports whether an X11 display is reachable. This includes:
