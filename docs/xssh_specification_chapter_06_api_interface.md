@@ -165,6 +165,11 @@ The native contract is as follows:
 - **Adapters:** macOS uses `pbpaste`/`pbcopy`; Windows uses the platform
   PowerShell clipboard tools; Linux detects the session and builds an ordered
   adapter chain:
+
+  The **XDG Desktop Portal** (`org.freedesktop.portal.Clipboard`, pure Go over
+  D-Bus, no external CLI tool) is the primary adapter when a session bus is
+  present. It works on both X11 and Wayland. If the portal is unavailable,
+  the chain falls through to session-specific adapters:
   - **Wayland + XWayland** (`WAYLAND_DISPLAY` set or `XDG_SESSION_TYPE=wayland`,
     with `DISPLAY` also set): `wl-paste`/`wl-copy` → pure-Go X11 reader → `xsel`.
   - **Native X11** (`DISPLAY` set, not Wayland): pure-Go X11 reader → `xsel`.
