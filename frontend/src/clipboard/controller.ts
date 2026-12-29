@@ -169,10 +169,21 @@ export class ClipboardController {
         });
     }
 
-    /** Report a failure to the UI hook (never throws into the I/O path). */
-    private report(err: Error, sid: string | null): void {
+    /**
+     * Report a failure to the UI hook (never throws into the I/O path).
+     *
+     * For automatic copies (triggered by text selection), `no_tool` errors are
+     * suppressed: they represent a stable environmental condition (no clipboard
+     * backend detected), not a transient failure. Showing them on every
+     * selection is noisy. Explicit copies still report `no_tool` so the user
+     * knows their deliberate request couldn't complete.
+     */
+    private report(err: Error, sid: string | null, kind: CopyKind): void {
         try {
-            if (this.errorHandler) this.errorHandler(err, sid);
+            if (!this.errorHandler) return;
+            const code = (err as { code?: string }).code;
+            if (kind === 'automatic' && code === 'no_tool') return;
+            this.errorHandler(err, sid);
         } catch {
             /* a broken UI hook must not break the clipboard flow */
         }
@@ -196,7 +207,7 @@ export class ClipboardController {
                 const err = raw instanceof Error ? raw : toClipboardError(raw);
                 // A rejected write is surfaced to the UI but never retried:
                 // the SSH input path must stay untouched.
-                this.report(err, op.sid);
+                this.report(err, op.sid, op.kind);
             } finally {
                 this.runningGeneration = 0;
                 this.pump();
