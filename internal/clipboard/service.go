@@ -18,6 +18,12 @@ type Adapter interface {
 	Write(ctx context.Context, text string) error
 }
 
+// Closer is an optional interface that adapters may implement to release
+// resources (e.g. a persistent X11 connection) when the service shuts down.
+type Closer interface {
+	Close()
+}
+
 // Service orchestrates adapters in their platform-defined order.
 type Service struct {
 	adapters []Adapter
@@ -58,13 +64,22 @@ func newService(adapters []Adapter) *Service {
 	}
 }
 
-// Close cancels pending operations. Native write processes are not killed;
-// detached clipboard owners therefore remain valid after application shutdown.
+// Close cancels pending operations and releases resources held by adapters
+// that implement Closer (e.g. the pure-Go X11 selection owner). Native write
+// processes are not killed; detached clipboard owners therefore remain valid
+// after application shutdown unless the adapter explicitly releases them.
 func (s *Service) Close() {
 	if s == nil || s.cancel == nil {
 		return
 	}
-	s.closeOnce.Do(s.cancel)
+	s.closeOnce.Do(func() {
+		s.cancel()
+		for _, a := range s.adapters {
+			if c, ok := a.(Closer); ok {
+				c.Close()
+			}
+		}
+	})
 }
 
 // Read returns the first successful adapter result. An empty string is a
