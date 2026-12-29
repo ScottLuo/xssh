@@ -300,6 +300,12 @@ func (a *App) domReady(ctx context.Context) {
 	windowShow(ctx)
 }
 
+// GetVersion returns the application version string set at compile time via
+// -ldflags "-X main.version=<value>".
+func (a *App) GetVersion() string {
+	return version
+}
+
 // isWrongKeyErr checks whether an error from OpenWithKey indicates the
 // wrong encryption key was used (wrong passphrase).
 func isWrongKeyErr(err error) bool {

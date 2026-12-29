@@ -83,6 +83,16 @@ html, body {
     padding: 8px;
 }
 
+.panel-footer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--fg-dim);
+}
+
 /* --- Host card --- */
 .host-card {
     position: relative;

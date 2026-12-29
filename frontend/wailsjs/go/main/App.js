@@ -18,6 +18,10 @@ export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
 
+export function GetVersion() {
+  return window['go']['main']['App']['GetVersion']();
+}
+
 export function OpenTab(arg1, arg2, arg3) {
   return window['go']['main']['App']['OpenTab'](arg1, arg2, arg3);
 }

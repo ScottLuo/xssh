@@ -75,6 +75,10 @@ Each host card displays:
 
 The host list is fetched from Go on startup via `GetHosts()`. After any CRUD operation, the frontend either refetches or updates the local array.
 
+### 5.3.4 Version Footer
+
+The bottom of the left panel displays the application version string in a `.panel-footer` element. The version is injected at compile time via `-ldflags "-X main.version=<value>"` and exposed to the frontend through the `GetVersion()` Wails binding. The default value is `"dev"` when no LDFLAGS are provided.
+
 ## 5.4 Tab Panel
 
 ### 5.4.1 Tab Manager

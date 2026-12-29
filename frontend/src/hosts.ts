@@ -1,5 +1,5 @@
 // hosts.ts — Left panel: host card rendering and CRUD modals.
-import { GetHosts, SaveHost, DeleteHost } from '../wailsjs/go/main/App';
+import { GetHosts, SaveHost, DeleteHost, GetVersion } from '../wailsjs/go/main/App';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import {
     loadTerminalSettings,
@@ -454,6 +454,19 @@ export async function initHosts(container: HTMLElement): Promise<() => void> {
     const list = document.createElement('div');
     list.className = 'host-list';
     container.appendChild(list);
+
+    // Version footer: displays the application version (set via LDFLAGS at build time).
+    const versionFooter = document.createElement('div');
+    versionFooter.className = 'panel-footer';
+    const versionSpan = document.createElement('span');
+    versionSpan.textContent = '…';
+    versionFooter.appendChild(versionSpan);
+    container.appendChild(versionFooter);
+    GetVersion().then((v) => {
+        versionSpan.textContent = v;
+    }).catch(() => {
+        versionSpan.textContent = '';
+    });
 
     /** Track the set of host IDs that currently have open tabs. */
     let hostsWithTabs = new Set<string>();

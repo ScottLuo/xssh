@@ -52,6 +52,7 @@ All methods below are on `*App` and are auto-bound by Wails.
 | `SetSetting` | `func (a *App) SetSetting(key, value string) error` | `SetSetting(key: string, value: string): Promise<void>` | Set a single app setting |
 | `ReadClipboard` | `func (a *App) ReadClipboard() (string, error)` | `ReadClipboard(): Promise<string>` | Read clipboard text through `internal/clipboard` |
 | `WriteClipboard` | `func (a *App) WriteClipboard(text string) error` | `WriteClipboard(text: string): Promise<void>` | Write clipboard text through `internal/clipboard` |
+| `GetVersion` | `func (a *App) GetVersion() string` | `GetVersion(): Promise<string>` | Return the application version (set via LDFLAGS at build time) |
 
 ### 6.2.3 Method Details
 
