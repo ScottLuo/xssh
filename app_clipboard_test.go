@@ -106,21 +106,24 @@ func TestApp_Clipboard_CancelledContext(t *testing.T) {
 }
 
 // TestApp_WriteClipboard_LinuxFake verifies WriteClipboard delivers Unicode
-// text to the writer tool through stdin, never through CLI arguments.
+// text to the writer tool through stdin, never through CLI arguments. With
+// DISPLAY empty the pure-Go X11 selection owner cannot open a display, so the
+// write falls through to the xsel fallback — exactly the path exercised here.
 func TestApp_WriteClipboard_LinuxFake(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("Linux-only test, skipping on %s", runtime.GOOS)
 	}
-	// Force an X11-only session so the first writer is the fake xclip.
+	// Force an X11 session with no reachable display so the pure-Go X11 owner
+	// fails and the xsel command adapter handles the write.
 	t.Setenv("XDG_SESSION_TYPE", "x11")
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("DISPLAY", "")
 
 	toolDir := t.TempDir()
 	outFile := filepath.Join(toolDir, "stdin.txt")
-	// xclip writes stdin to a marker file so the test can verify content.
+	// xsel writes stdin to a marker file so the test can verify content.
 	// Only absolute paths are used: PATH is replaced with toolDir below.
-	writeFakeTool(t, toolDir, "xclip", "/bin/cat > "+outFile)
+	writeFakeTool(t, toolDir, "xsel", "/bin/cat > "+outFile)
 	t.Setenv("PATH", toolDir)
 
 	a := newClipboardApp(t)

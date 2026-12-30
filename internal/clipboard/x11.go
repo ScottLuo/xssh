@@ -75,11 +75,11 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("generate XID: %w", err)
 	}
 	requestor := xproto.Window(id)
-	if err := xproto.CreateWindow(conn, 0, requestor, xproto.Window(0), 0, 0, 1, 1, 0,
+	if err := xproto.CreateWindowChecked(conn, 0, requestor, xproto.Window(0), 0, 0, 1, 1, 0,
 		xproto.WindowClassInputOnly, 0, 0, nil).Check(); err != nil {
 		return "", fmt.Errorf("create requestor window: %w", err)
 	}
-	defer xproto.DestroyWindow(conn, requestor).Check() //nolint:errcheck
+	defer xproto.DestroyWindowChecked(conn, requestor).Check() //nolint:errcheck
 
 	text, err := r.getSelection(conn, requestor, atomClipboard, utf8.Atom)
 	switch {
@@ -106,7 +106,7 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 // selection is unowned or contains no data.
 func (r *Reader) getSelection(conn *xgb.Conn, requestor xproto.Window, sel xproto.Atom, target xproto.Atom) (string, error) {
 	// TimeCurrentTime lets the X server use its own current timestamp.
-	cookie := xproto.ConvertSelection(conn, requestor, sel, target, 0, xproto.TimeCurrentTime)
+	cookie := xproto.ConvertSelectionChecked(conn, requestor, sel, target, 0, xproto.TimeCurrentTime)
 	if err := cookie.Check(); err != nil {
 		return "", fmt.Errorf("ConvertSelection: %w", err)
 	}
